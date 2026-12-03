@@ -1,0 +1,338 @@
+---
+# ===========================================================================
+# 種別: OS_gathering（HW_NW障害ログの取得・配置・世代管理）
+# 対象: syslogサーバ（HW/NW機器のログが集まっているサーバ）
+# モジュール: ansible.builtin.assert / set_fact / fail / stat / command / file / copy
+#             / find / debug
+# ---------------------------------------------------------------------------
+# 処理:
+#   1. 入力チェック（3リストの行数、同じ格納先での同名ファイル）
+#   2. 対象ログの存在確認（無いログは「取得できなかったログ」に記録して続行。
+#      1つも無ければ異常終了）
+#   3. 格納先ディレクトリ（日付フォルダの親）があるか確認し、無ければ作る
+#   4. <格納先>/<YYYYMMDDHHMMSS>/<ホスト名>/ を作る
+#   5. 対象ログを配置する（失敗分は記録し、異常終了にはしない）
+#   6. 配置できたか確認する（存在とサイズ）
+#   7. ローテーション（最後に行う）: 前回分の世代を zip 化し、保管期間を過ぎた世代を削除する
+#   8. 保管数チェック: 保管期間を過ぎた世代が残っていないこと、今回分があることを確認する
+#   9. 結果を出力する
+#
+# 変数（パラメータシート「HW_NW障害ログ収集設定」由来・複数具体値変数）:
+#   VAR_target_log_file_paths … 取得対象ログファイルパス
+#   VAR_store_dir_paths       … 格納先ディレクトリパス
+#   VAR_retention_days        … 保管期間日数
+#
+# 配置先: <格納先ディレクトリパス>/<YYYYMMDDHHMMSS>/<ホスト名>/<ログファイル名>
+#   例) /var/log_collect/hw_nw/20261203130000/syslog01/switch01.log
+#
+# 保管期間:
+#   世代名（YYYYMMDDHHMMSS）の日時と今回の実行時刻の差が保管期間日数を超えた世代を削除する。
+#   同じ格納先に異なる保管期間の行がある場合は、最も長い保管期間を使う。
+#
+# 冪等性:
+#   実行のたびに新しい世代を作る処理のため、2回目の実行でも changed が出る。
+#   個々のタスクは creates / state 指定で、二重に実行しても壊れないようにしている。
+# ===========================================================================
+
+# --- 1. 入力チェック -----------------------------------------------------------
+- name: パラメータシートの3項目の行数が揃っていることを確認する
+  ansible.builtin.assert:
+    that:
+      - VAR_target_log_file_paths | length > 0
+      - VAR_target_log_file_paths | length == VAR_store_dir_paths | length
+      - VAR_target_log_file_paths | length == VAR_retention_days | length
+    fail_msg: >-
+      パラメータシート「HW_NW障害ログ収集設定」の行数が揃っていません
+      （取得対象ログファイルパス={{ VAR_target_log_file_paths | length }}行 /
+      格納先ディレクトリパス={{ VAR_store_dir_paths | length }}行 /
+      保管期間日数={{ VAR_retention_days | length }}行）。
+    quiet: true
+
+- name: 入力値を1行ずつの一覧にまとめる
+  ansible.builtin.set_fact:
+    hw_nw_rows: >-
+      {{ hw_nw_rows | default([]) + [{
+           'target_log_file': item.0,
+           'store_dir': item.1 | regex_replace('/+$', ''),
+           'retention_days': item.2 | int
+         }] }}
+  loop: "{{ VAR_target_log_file_paths | zip(VAR_store_dir_paths, VAR_retention_days) | list }}"
+  loop_control:
+    label: "{{ item.0 }}"
+
+- name: 格納先ごとのファイル名を組み立てる（同名チェック用）
+  ansible.builtin.set_fact:
+    hw_nw_store_keys: "{{ hw_nw_rows | map(attribute='store_dir') | zip(hw_nw_rows | map(attribute='target_log_file') | map('basename')) | map('join', '/') | list }}"
+
+- name: 同じ格納先に同じファイル名のログがあれば異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "同じ格納先に同じファイル名のログがあります（{{ inventory_hostname }}）。格納時に上書きされるため中止します。"
+      - "{{ VAR_target_log_file_paths | zip(hw_nw_store_keys) | selectattr('1', 'in', dup_keys) | map('first') | list }}"
+  vars:
+    dup_keys: >-
+      {% set d = [] %}{% for k in hw_nw_store_keys %}{% if (hw_nw_store_keys | select('equalto', k) | list | length) > 1 and k not in d %}{% set _ = d.append(k) %}{% endif %}{% endfor %}{{ d }}
+  when: (hw_nw_store_keys | unique | list | length) < (hw_nw_store_keys | length)
+
+# --- 2. 対象ログ存在確認（before） ----------------------------------------------
+- name: 対象ログファイルの存在を確認する
+  ansible.builtin.stat:
+    path: "{{ item.target_log_file }}"
+    get_checksum: false
+  loop: "{{ hw_nw_rows }}"
+  loop_control:
+    label: "{{ item.target_log_file }}"
+  register: hw_nw_src_stat
+
+- name: 取得できるログと取得できないログを分ける
+  ansible.builtin.set_fact:
+    hw_nw_found_rows: "{{ hw_nw_src_stat.results | selectattr('stat.exists') | selectattr('stat.isreg') | map(attribute='item') | list }}"
+
+- name: 取得できないログ（存在しない、または通常ファイルでない）を洗い出す
+  ansible.builtin.set_fact:
+    hw_nw_missing_logs: "{{ hw_nw_rows | map(attribute='target_log_file') | difference(hw_nw_found_rows | map(attribute='target_log_file')) }}"
+
+- name: 対象ログが1つも無ければ異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "対象ログが1つもありません（{{ inventory_hostname }}）。ログ取得を中止します。"
+      - "{{ hw_nw_missing_logs }}"
+  when: hw_nw_found_rows | length == 0
+
+- name: 実行時刻を取得する（syslogサーバの時刻）
+  ansible.builtin.command:
+    argv: [date, "{{ get_hw_nw_log_ts_date_format }}"]
+  register: hw_nw_ts_result
+  changed_when: false
+
+- name: 配置先と格納先ごとの保管期間を決める
+  ansible.builtin.set_fact:
+    hw_nw_run_ts: "{{ hw_nw_ts_result.stdout | trim }}"
+    hw_nw_retention_by_dir: >-
+      {% set r = {} %}{% for d in hw_nw_rows | map(attribute='store_dir') | unique %}{% set _ = r.update({d: (hw_nw_rows | selectattr('store_dir', 'equalto', d) | map(attribute='retention_days') | max)}) %}{% endfor %}{{ r }}
+
+- name: 配置先パスを組み立てる
+  ansible.builtin.set_fact:
+    hw_nw_store_items: >-
+      {{ hw_nw_store_items | default([]) + [item | combine({
+           'run_dir': item.store_dir ~ '/' ~ hw_nw_run_ts ~ '/' ~ inventory_hostname,
+           'dest': item.store_dir ~ '/' ~ hw_nw_run_ts ~ '/' ~ inventory_hostname ~ '/' ~ (item.target_log_file | basename)
+         })] }}
+  loop: "{{ hw_nw_found_rows }}"
+  loop_control:
+    label: "{{ item.target_log_file }}"
+
+# --- 3. 格納先ディレクトリ存在確認・作成 ------------------------------------------
+- name: 格納先ディレクトリの存在を確認する（before）
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
+  register: hw_nw_store_before
+
+- name: 格納先ディレクトリが無ければ作成する
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    mode: "{{ get_hw_nw_log_dir_mode }}"
+  loop: "{{ hw_nw_store_before.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+- name: 格納先がディレクトリであることを確認する（after）
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
+  register: hw_nw_store_after
+
+- name: 格納先ディレクトリを検証する
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir
+    fail_msg: "格納先ディレクトリを用意できません: {{ item.item }}"
+    quiet: true
+  loop: "{{ hw_nw_store_after.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# --- 4. 日付フォルダ/ホスト名ディレクトリ作成 -------------------------------------
+- name: 日付フォルダ/ホスト名ディレクトリを作成する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "{{ get_hw_nw_log_dir_mode }}"
+  loop: "{{ hw_nw_store_items | map(attribute='run_dir') | unique | list }}"
+
+# --- 5. ログを配置 -------------------------------------------------------------
+- name: 対象ログを日付フォルダに配置する
+  ansible.builtin.copy:
+    src: "{{ item.target_log_file }}"
+    dest: "{{ item.dest }}"
+    remote_src: true
+    mode: "0640"
+  loop: "{{ hw_nw_store_items }}"
+  loop_control:
+    label: "{{ item.target_log_file }}"
+  register: hw_nw_copy
+  failed_when: false
+
+# --- 6. 配置確認（after） -------------------------------------------------------
+- name: 配置したログを確認する
+  ansible.builtin.stat:
+    path: "{{ item.dest }}"
+    get_checksum: false
+  loop: "{{ hw_nw_store_items }}"
+  loop_control:
+    label: "{{ item.dest }}"
+  register: hw_nw_dest_stat
+
+- name: 配置できたログと配置できなかったログを変数に格納する
+  ansible.builtin.set_fact:
+    hw_nw_stored_logs: "{{ hw_nw_stored_logs | default([]) + ([item.dest] if (ok | bool) else []) }}"
+    hw_nw_failed_logs: >-
+      {{ hw_nw_failed_logs | default([]) + ([] if (ok | bool) else [item.target_log_file
+         ~ ' (' ~ (hw_nw_copy.results[idx].msg | default('配置先にファイルが無い、またはサイズが一致しない')) ~ ')']) }}
+  vars:
+    # syslog は配置中も追記されるため、配置先が元のサイズ以上なら配置できたとみなす
+    src_size: "{{ (hw_nw_src_stat.results | selectattr('item.target_log_file', 'equalto', item.target_log_file) | first).stat.size }}"
+    ok: >-
+      {{ hw_nw_dest_stat.results[idx].stat.exists
+         and hw_nw_dest_stat.results[idx].stat.size | int >= src_size | int }}
+  loop: "{{ hw_nw_store_items }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.target_log_file }}"
+
+# --- 7. ローテーション（最後に行う） ---------------------------------------------
+- name: 前回分の日付フォルダを探す
+  ansible.builtin.find:
+    paths: "{{ hw_nw_retention_by_dir.keys() | list }}"
+    file_type: directory
+    patterns: "{{ get_hw_nw_log_ts_dir_regex }}"
+    use_regex: true
+    recurse: false
+  register: hw_nw_prev_found
+
+- name: 今回分を除いた前回分の日付フォルダを決める
+  ansible.builtin.set_fact:
+    hw_nw_prev_dirs: "{{ hw_nw_prev_found.files | map(attribute='path') | reject('search', '/' ~ hw_nw_run_ts ~ '$') | sort | list }}"
+    hw_nw_python: "{{ ansible_python_interpreter | default(ansible_facts.discovered_interpreter_python) | default('/usr/bin/python3') }}"
+
+- name: 前回分の日付フォルダを zip 化する
+  ansible.builtin.command:
+    argv: ["{{ hw_nw_python }}", -m, zipfile, -c, "{{ item | basename }}.zip", "{{ item | basename }}"]
+    chdir: "{{ item | dirname }}"
+    creates: "{{ item }}.zip"
+  loop: "{{ hw_nw_prev_dirs }}"
+
+- name: 作成した zip が壊れていないか確認する
+  ansible.builtin.command:
+    argv: ["{{ hw_nw_python }}", -m, zipfile, -t, "{{ item }}.zip"]
+  loop: "{{ hw_nw_prev_dirs }}"
+  register: hw_nw_zip_test
+  changed_when: false
+  failed_when: false
+
+- name: zip 化できた前回分の日付フォルダを削除する
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ hw_nw_zip_test.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc == 0
+
+- name: 検証に失敗した zip を削除する（元のフォルダは残し、次回に作り直す）
+  ansible.builtin.file:
+    path: "{{ item.item }}.zip"
+    state: absent
+  loop: "{{ hw_nw_zip_test.results }}"
+  loop_control:
+    label: "{{ item.item }}.zip"
+  when: item.rc != 0
+
+- name: 格納先の世代（日付フォルダと zip）を一覧する
+  ansible.builtin.find:
+    paths: "{{ hw_nw_retention_by_dir.keys() | list }}"
+    file_type: any
+    patterns: "{{ get_hw_nw_log_ts_entry_regex }}"
+    use_regex: true
+    recurse: false
+  register: hw_nw_gen_found
+
+- name: 保管期間を過ぎた世代を洗い出す
+  ansible.builtin.set_fact:
+    hw_nw_expired: "{{ hw_nw_expired | default([]) + [item.path] }}"
+  vars:
+    entry_ts: "{{ (item.path | basename)[:14] }}"
+    age_days: >-
+      {{ ((hw_nw_run_ts | to_datetime(get_hw_nw_log_ts_py_format))
+          - (entry_ts | to_datetime(get_hw_nw_log_ts_py_format))).days }}
+  loop: "{{ hw_nw_gen_found.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when:
+    - entry_ts != hw_nw_run_ts
+    - age_days | int > hw_nw_retention_by_dir[item.path | dirname] | int
+
+- name: 保管期間を過ぎた世代を削除する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ hw_nw_expired | default([]) }}"
+
+# --- 8. 保管数チェック ----------------------------------------------------------
+- name: ローテーション後の世代を一覧する
+  ansible.builtin.find:
+    paths: "{{ hw_nw_retention_by_dir.keys() | list }}"
+    file_type: any
+    patterns: "{{ get_hw_nw_log_ts_entry_regex }}"
+    use_regex: true
+    recurse: false
+  register: hw_nw_gen_after
+
+- name: 保管期間を過ぎたのに残っている世代を洗い出す
+  ansible.builtin.set_fact:
+    hw_nw_over_retention: "{{ hw_nw_over_retention | default([]) + [item.path] }}"
+  vars:
+    entry_ts: "{{ (item.path | basename)[:14] }}"
+    age_days: >-
+      {{ ((hw_nw_run_ts | to_datetime(get_hw_nw_log_ts_py_format))
+          - (entry_ts | to_datetime(get_hw_nw_log_ts_py_format))).days }}
+  loop: "{{ hw_nw_gen_after.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: age_days | int > hw_nw_retention_by_dir[item.path | dirname] | int
+
+- name: 格納先ごとの保管中の世代をまとめる
+  ansible.builtin.set_fact:
+    hw_nw_generations: "{{ hw_nw_generations | default({}) | combine({item: (hw_nw_gen_after.files | map(attribute='path') | select('match', item ~ '/') | map('basename') | sort | list)}) }}"
+  loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
+
+- name: 保管数が合っているか確認する（期限切れが残っていない・今回分がある）
+  ansible.builtin.assert:
+    that:
+      - hw_nw_over_retention | default([]) | length == 0
+      - hw_nw_run_ts in hw_nw_generations[item]
+    fail_msg: >-
+      保管数が合っていません（{{ item }}）。保管中: {{ hw_nw_generations[item] }} /
+      期限切れで残っている世代: {{ hw_nw_over_retention | default([]) }}
+    quiet: true
+  loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
+
+# --- 9. 結果出力 ---------------------------------------------------------------
+- name: 取得したログと取得できなかったログを出力する
+  ansible.builtin.debug:
+    msg:
+      - "実行時刻: {{ hw_nw_run_ts }}"
+      - "取得したログファイル（{{ hw_nw_stored_logs | default([]) | length }}件）:"
+      - "{{ hw_nw_stored_logs | default([]) }}"
+      - "取得できなかったログファイル（{{ (hw_nw_missing_logs + hw_nw_failed_logs | default([])) | length }}件）:"
+      - "{{ hw_nw_missing_logs | map('regex_replace', '$', ' (対象ログが存在しない)') | list + hw_nw_failed_logs | default([]) }}"
+      - "zip化した前回分: {{ hw_nw_zip_test.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | map('regex_replace', '$', '.zip') | list }}"
+      - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ hw_nw_zip_test.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+      - "保管期間超過で削除: {{ hw_nw_expired | default([]) }}"
+      - "保管中の世代: {{ hw_nw_generations }}"

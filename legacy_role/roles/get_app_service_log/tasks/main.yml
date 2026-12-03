@@ -1,0 +1,35 @@
+---
+# ===========================================================================
+# get_app_service_log ロール エントリポイント
+# ---------------------------------------------------------------------------
+# 対象サーバの OS に応じて、次のどちらかのタスクを読み込んで実行する。
+#   RHEL    … rhel_get_app_service_log.yml
+#   Windows … win_get_app_service_log.yml
+#
+# Movement は1本で、パラメータシートに登録したホスト（RHEL・Windows 混在可）を
+# 対象にする。ホストごとに OS を判定し、読み込むタスクを切り替える。
+# ※ Windows ホストへの接続方式（WinRM）は機器一覧の認証方式で決まる前提。未検証。
+# ===========================================================================
+
+- name: OS を判定するための最小限の情報を取得する（min subset。Windows でも os_family が取れる）
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+
+- name: 対応している OS か確認する
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family in ['RedHat', 'Windows']
+    fail_msg: "対応していない OS です（{{ inventory_hostname }}: {{ ansible_facts.os_family | default('不明') }}）。RHEL または Windows で実行してください。"
+    quiet: true
+
+- name: RHEL 用の障害ログ取得タスクを読み込む
+  ansible.builtin.include_tasks: rhel_get_app_service_log.yml
+  when: ansible_facts.os_family == 'RedHat'
+
+- name: Windows 用の障害ログ取得タスクを読み込む（Windows では sudo が使えないため become を外す）
+  ansible.builtin.include_tasks:
+    file: win_get_app_service_log.yml
+    apply:
+      become: false
+  when: ansible_facts.os_family == 'Windows'

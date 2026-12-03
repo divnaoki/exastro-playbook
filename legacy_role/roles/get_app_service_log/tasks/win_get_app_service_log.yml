@@ -1,0 +1,156 @@
+---
+# ===========================================================================
+# 種別: OS_gathering（アプリケーション_サービス障害ログの取得）
+# 対象: 障害対象ホスト（Windows / WinRM 接続）
+# モジュール: ansible.builtin.assert / set_fact / fail / file / fetch / copy / stat / debug
+#             ansible.windows.win_stat
+# ---------------------------------------------------------------------------
+# 処理は rhel_get_app_service_log.yml と同じ。違いは次のとおり。
+#   - 存在確認は ansible.windows.win_stat で行う
+#   - ファイル名は Windows のパス（C:\...）から win_basename で取り出す
+#   - 同名チェックは大文字・小文字を区別しない（Windows のファイル名の扱いに合わせる）
+#
+# 取得先: {{ __conductor_workflowdir__ }}/log_collect_auto/files/<ホスト名>/<連番>_<ファイル名>
+# 変数ファイル: {{ __conductor_workflowdir__ }}/log_collect_auto/vars/<ホスト名>.yml
+#
+# ※ 検証環境（Docker）では Windows を再現できないため未検証。実機で確認すること。
+# ===========================================================================
+
+# --- 1. 入力チェック -----------------------------------------------------------
+- name: Conductorディレクトリ（予約変数）が渡されていることを確認する
+  ansible.builtin.assert:
+    that:
+      - __conductor_workflowdir__ is defined
+      - __conductor_workflowdir__ | length > 0
+    fail_msg: "__conductor_workflowdir__ が未定義です。本Movementは Conductor から実行してください。"
+    quiet: true
+
+- name: パラメータシートの2項目の行数が揃っていることを確認する
+  ansible.builtin.assert:
+    that:
+      - VAR_target_log_file_paths | length > 0
+      - VAR_target_log_file_paths | length == VAR_store_dir_paths | length
+    fail_msg: >-
+      パラメータシート「アプリケーション_サービス障害ログ収集設定」の行数が揃っていません
+      （取得対象ログファイルパス={{ VAR_target_log_file_paths | length }}行 /
+      格納先ディレクトリパス={{ VAR_store_dir_paths | length }}行）。
+    quiet: true
+
+- name: 入力値を1行ずつの一覧にまとめる
+  ansible.builtin.set_fact:
+    app_rows: >-
+      {{ app_rows | default([]) + [{
+           'target_log_file': item.0,
+           'file_name': item.0 | ansible.builtin.win_basename,
+           'store_dir': item.1 | regex_replace('/+$', '')
+         }] }}
+  loop: "{{ VAR_target_log_file_paths | zip(VAR_store_dir_paths) | list }}"
+  loop_control:
+    label: "{{ item.0 }}"
+
+- name: 同じ格納先に同じファイル名のログがあれば異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "同じ格納先に同じファイル名のログがあります（{{ inventory_hostname }}）。格納時に上書きされるため中止します。"
+      - "{{ app_rows | map(attribute='target_log_file') | list }}"
+  vars:
+    keys: "{{ app_rows | map(attribute='store_dir') | zip(app_rows | map(attribute='file_name') | map('lower')) | map('join', '/') | list }}"
+  when: (keys | unique | list | length) < (keys | length)
+
+- name: Conductorディレクトリの作業ディレクトリ名を決める
+  ansible.builtin.set_fact:
+    app_stage_root: "{{ __conductor_workflowdir__ }}/{{ get_app_service_log_stage_name }}"
+
+# --- 2. 対象ログ存在確認（before） ----------------------------------------------
+- name: 対象ログファイルの存在を確認する
+  ansible.windows.win_stat:
+    path: "{{ item.target_log_file }}"
+    get_checksum: false
+  loop: "{{ app_rows }}"
+  loop_control:
+    label: "{{ item.target_log_file }}"
+  register: app_src_stat
+
+- name: 取得できるログを決める（存在し、ディレクトリでないもの）
+  ansible.builtin.set_fact:
+    app_found_rows: "{{ app_src_stat.results | selectattr('stat.exists') | rejectattr('stat.isdir') | map(attribute='item') | list }}"
+
+- name: 取得できないログを洗い出す
+  ansible.builtin.set_fact:
+    app_missing_logs: "{{ app_rows | map(attribute='target_log_file') | difference(app_found_rows | map(attribute='target_log_file')) }}"
+
+- name: 対象ログが1つも無ければ異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "対象ログが1つもありません（{{ inventory_hostname }}）。ログ取得を中止します。"
+      - "{{ app_missing_logs }}"
+  when: app_found_rows | length == 0
+
+# --- 3. Conductorディレクトリへ取得 ---------------------------------------------
+- name: Conductorディレクトリに作業ディレクトリを作成する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ app_stage_root }}/files/{{ inventory_hostname }}"
+    - "{{ app_stage_root }}/vars"
+  delegate_to: localhost
+
+- name: 対象ログを Conductorディレクトリへ取得する
+  ansible.builtin.fetch:
+    src: "{{ item.target_log_file }}"
+    dest: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+    flat: true
+    fail_on_missing: false
+  loop: "{{ app_found_rows }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.target_log_file }}"
+  register: app_fetch
+
+# --- 4. 変数ファイルを格納 -----------------------------------------------------
+- name: 変数ファイルに書く内容を組み立てる
+  ansible.builtin.set_fact:
+    app_stage_items: >-
+      {{ app_stage_items | default([]) + [item | combine({
+           'staged_path': app_stage_root ~ '/files/' ~ inventory_hostname ~ '/' ~ idx ~ '_' ~ item.file_name
+         })] }}
+  loop: "{{ app_found_rows }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.target_log_file }}"
+
+- name: 配置先パスを書いた変数ファイルを Conductorディレクトリへ置く
+  ansible.builtin.copy:
+    dest: "{{ app_stage_root }}/vars/{{ inventory_hostname }}.yml"
+    content: |
+      # get_app_service_log（Windows）が作成。put_log が読み込む
+      {{ {'log_collect_host': inventory_hostname,
+          'log_collect_items': app_stage_items,
+          'log_collect_missing': app_missing_logs} | to_nice_yaml(indent=2) }}
+    mode: "0644"
+  delegate_to: localhost
+
+# --- 5. 事後確認（after） --------------------------------------------------------
+- name: 取得したログが Conductorディレクトリにあることを確認する
+  ansible.builtin.stat:
+    path: "{{ item.staged_path }}"
+    get_checksum: false
+  loop: "{{ app_stage_items }}"
+  loop_control:
+    label: "{{ item.target_log_file }}"
+  register: app_staged_stat
+  delegate_to: localhost
+
+- name: 取得できなかったログを洗い出す
+  ansible.builtin.set_fact:
+    app_fetch_failed: "{{ app_staged_stat.results | rejectattr('stat.exists') | map(attribute='item.target_log_file') | list }}"
+
+- name: 取得結果を出力する
+  ansible.builtin.debug:
+    msg:
+      - "ホスト: {{ inventory_hostname }}"
+      - "変数ファイル: {{ app_stage_root }}/vars/{{ inventory_hostname }}.yml"
+      - "取得したログ（{{ (app_stage_items | length) - (app_fetch_failed | length) }}件）: {{ app_stage_items | map(attribute='target_log_file') | difference(app_fetch_failed) }}"
+      - "取得できなかったログ（{{ (app_missing_logs + app_fetch_failed) | length }}件）: {{ app_missing_logs + app_fetch_failed }}"

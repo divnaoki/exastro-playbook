@@ -1,0 +1,30 @@
+---
+# ===========================================================================
+# put_log（ログ格納・世代管理 / 作業対象: syslogサーバ）
+# ---------------------------------------------------------------------------
+# 取得対象ログ・格納先は、get_app_service_log が Conductorディレクトリに置いた
+# 変数ファイル（{{ __conductor_workflowdir__ }}/log_collect_auto/vars/<ホスト名>.yml）から読む。
+#
+# パラメータシート「ログ収集_syslogサーバ設定」（ホスト単位・バンドルOFF）由来の変数:
+#   VAR_syslog_retention_days … 保管期間日数（syslogサーバ上の全格納先に適用する。
+#                        このシートで syslogサーバを put_log の作業対象ホストにする役目も持つ）
+# ===========================================================================
+
+# 保管期間日数（この日数を超えた世代を削除する）
+VAR_syslog_retention_days: 7
+
+# --- 以下はロール内部の固定値（Exastroの代入値自動登録の対象外） ---
+
+# 格納ディレクトリ（格納先・日付フォルダ・ホスト名ディレクトリ）の権限
+put_log_dir_mode: "0750"
+
+# Conductorディレクトリ配下の作業ディレクトリ名（get_app_service_log と同じ名前にする）
+put_log_stage_name: log_collect_auto
+
+# 日付フォルダ名の書式（date コマンド書式 / Python strptime 書式）
+put_log_ts_date_format: "+%Y%m%d%H%M%S"
+put_log_ts_py_format: "%Y%m%d%H%M%S"
+
+# 日付フォルダ・zip を見分ける正規表現（find の patterns 用）
+put_log_ts_dir_regex: '^[0-9]{14}$'
+put_log_ts_entry_regex: '^[0-9]{14}(\.zip)?$'

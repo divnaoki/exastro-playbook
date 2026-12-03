@@ -83,6 +83,30 @@ Movement 間のデータ受け渡しには、Exastro の予約変数 `__conducto
 
 `defaults/main.yml` のうち `log_collect_ts_*` で始まる変数はロール内部の固定値で、代入値自動登録の対象外です。
 
+## ロールパッケージ「ログ収集自動化」（2026-12 追加）
+
+HW_NW 障害ログとアプリケーション/サービス障害ログを、syslog サーバへ世代管理しながら保管するロール一式です。上の「ログ採取」一式とは別の Conductor で使います。
+
+```
+legacy_role/roles/
+├── get_hw_nw_log/        # syslogサーバ上の対象ログを格納先へ配置し、前回分zip化・保管期間超過の削除・保管数チェック
+├── get_app_service_log/  # main.yml で接続先の OS を判定し rhel_ / win_ を読み込む。ログと変数ファイルを Conductorディレクトリへ
+│   └── tasks/{main,rhel_get_app_service_log,win_get_app_service_log}.yml
+└── put_log/              # 変数ファイルを読み、syslogサーバへ配置。前回分zip化・保管期間超過の削除・保管数チェック
+```
+
+| Conductor | Movement（ロール） |
+|---|---|
+| 【ログ収集自動化】HW_NW障害ログ取得 | ログ収集_HW_NW障害ログ取得（get_hw_nw_log） |
+| 【ログ収集自動化】アプリケーション_サービス障害ログ取得（RHEL） | 【RHEL】…障害ログ取得（get_app_service_log）→ ログ収集_障害ログ格納（put_log） |
+| 【ログ収集自動化】アプリケーション_サービス障害ログ取得（WIN） | 【WIN】…障害ログ取得（get_app_service_log、WinRM）→ ログ収集_障害ログ格納（put_log） |
+
+- 格納先: `<格納先ディレクトリパス>/<YYYYMMDDHHMMSS>/<ホスト名>/<ファイル名>`
+- パラメータシート: HW_NW障害ログ収集設定（取得対象ログファイルパス・格納先ディレクトリパス・保管期間日数）、アプリケーション_サービス障害ログ収集設定（取得対象ログファイルパス・格納先ディレクトリパス）、ログ収集_syslogサーバ設定（保管期間日数。put_log の作業対象ホストもこのシートで決まる）
+- 一部のログが無い・格納に失敗した場合は一覧に出して正常終了。1つも無い場合は異常終了。
+- アプリ側の RHEL 用と WIN 用は同じパラメータシートを使うため、RHEL ホストと Windows ホストの行は別のオペレーションに登録する。
+- win_get_app_service_log.yml は未検証（構文チェックのみ）。
+
 ## 使い方
 
 Exastro に登録した内容（パラメータシート・Movement・代入値自動登録設定・Conductor）と、API での登録方法は [docs/exastro_registration.md](docs/exastro_registration.md) にまとめています。

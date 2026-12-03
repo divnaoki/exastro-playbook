@@ -141,7 +141,7 @@ Movement2 の作業対象ホスト（exastro-sv）を決めるためのシート
 3. 「作業実行」を押す（即時実行）
 4. Movement2 の作業状態確認画面で、ログの最後に「取得したログファイル」「格納に失敗したログファイル」が出ていることを確認する
 
-API での実行は 12/2 の時点では成功していません（[5章](#5-登録しなかったものapi-で失敗したもの)）。
+12/2 は API での実行に失敗したため画面で実行しました。正しい API は [5章](#5-登録しなかったものapi-で失敗したもの) に書いています（12/3 に確認済み）。
 
 ---
 
@@ -420,7 +420,7 @@ ita /menu/execution_list_ansible_role/filter/ '{}' \
 | 作業対象ホストの登録 | `target_host_ansible_role/maintenance/all/` | 499「対象のメニューに対するRegisterの操作の権限がありません」 | 登録していない。Exastro v2 では作業対象ホストを直接登録できないため、パラメータシート「ログ格納先サーバ」を追加して決めるようにした |
 | Conductor の実行 | `/driver/conductor/execute/` | 404 | パスが間違っていた。ブラウザで実行した（[3.4](#34-conductor-の実行)） |
 
-API で Conductor を実行する場合は、次の形になるはずです。**まだ試していない**ので、使う前に1回確かめてください。
+API で Conductor を実行する場合は、次の形です（2026-12-03 に dev1 で実行できることを確認済み。成功すると `data.conductor_instance_id` が返ります）。
 
 ```bash
 ita /menu/conductor_class_edit/conductor/execute/ '{

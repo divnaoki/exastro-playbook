@@ -1,0 +1,330 @@
+---
+# ===========================================================================
+# 種別: OS_gathering（障害ログの格納・世代管理）
+# 対象: syslogサーバ
+# モジュール: ansible.builtin.assert / set_fact / fail / command / stat / file / copy
+#             / find / debug
+# ---------------------------------------------------------------------------
+# 処理:
+#   1. Conductorディレクトリの変数ファイルを読み込み、格納先パスを取得する
+#   2. 格納先ディレクトリ（日付フォルダの親）があるか確認し、無ければ作る
+#   3. <格納先>/<YYYYMMDDHHMMSS>/<ホスト名>/ を作る
+#   4. ログを配置する（失敗分は記録し、異常終了にはしない）
+#   5. 配置できたか確認する（存在とサイズ）
+#   6. ローテーション（最後に行う）: 前回分の世代を zip 化し、保管期間を過ぎた世代を削除する
+#   7. 保管数チェック: 保管期間を過ぎた世代が残っていないこと、今回分があることを確認する
+#   8. 結果を出力する
+#
+# 配置先: <格納先ディレクトリパス>/<YYYYMMDDHHMMSS>/<ホスト名>/<ログファイル名>
+#   例) /var/log_collect/app_service/20261203130000/web01/app.log
+#
+# 保管期間:
+#   世代名（YYYYMMDDHHMMSS）の日時と今回の実行時刻の差が保管期間日数を超えた世代を削除する。
+#   保管期間日数はパラメータシート「ログ収集_syslogサーバ設定」の値（VAR_syslog_retention_days）を
+#   すべての格納先に使う。
+#
+# 変数:
+#   VAR_syslog_retention_days … 保管期間日数（パラメータシート「ログ収集_syslogサーバ設定」）
+#
+# 冪等性:
+#   実行のたびに新しい世代を作る処理のため、2回目の実行でも changed が出る。
+#   個々のタスクは creates / state 指定で、二重に実行しても壊れないようにしている。
+#
+# zip 化は外部コレクションに依存しないよう、Python 標準ライブラリ（python -m zipfile）で行う。
+# ===========================================================================
+
+# --- 1. 変数ファイル読み込み ---------------------------------------------------
+- name: Conductorディレクトリ（予約変数）が渡されていることを確認する
+  ansible.builtin.assert:
+    that:
+      - __conductor_workflowdir__ is defined
+      - __conductor_workflowdir__ | length > 0
+    fail_msg: "__conductor_workflowdir__ が未定義です。本Movementは Conductor から実行してください。"
+    quiet: true
+
+- name: Conductorディレクトリの変数ファイル一覧を取得する
+  ansible.builtin.set_fact:
+    put_stage_root: "{{ __conductor_workflowdir__ }}/{{ put_log_stage_name }}"
+    put_vars_files: "{{ lookup('ansible.builtin.fileglob', __conductor_workflowdir__ ~ '/' ~ put_log_stage_name ~ '/vars/*.yml', wantlist=True) | sort }}"
+
+- name: 変数ファイルが無ければ異常終了する
+  ansible.builtin.fail:
+    msg: >-
+      {{ put_stage_root }}/vars に変数ファイルがありません。
+      ログ取得の Movement（get_app_service_log）が正常終了しているか確認してください。
+  when: put_vars_files | length == 0
+
+- name: Conductorディレクトリの変数ファイルを読み込む
+  ansible.builtin.set_fact:
+    put_hosts: "{{ put_hosts | default([]) + [lookup('ansible.builtin.file', item) | from_yaml] }}"
+  loop: "{{ put_vars_files }}"
+
+- name: 実行時刻を取得する（syslogサーバの時刻）
+  ansible.builtin.command:
+    argv: [date, "{{ put_log_ts_date_format }}"]
+  register: put_ts_result
+  changed_when: false
+
+- name: 配置するログの一覧を組み立てる
+  ansible.builtin.set_fact:
+    put_run_ts: "{{ put_ts_result.stdout | trim }}"
+    put_items: >-
+      {{ put_items | default([]) + [item.1 | combine({
+           'host': item.0.log_collect_host,
+           'run_dir': item.1.store_dir ~ '/' ~ (put_ts_result.stdout | trim) ~ '/' ~ item.0.log_collect_host,
+           'dest': item.1.store_dir ~ '/' ~ (put_ts_result.stdout | trim) ~ '/' ~ item.0.log_collect_host ~ '/' ~ item.1.file_name
+         })] }}
+  loop: "{{ put_hosts | subelements('log_collect_items') }}"
+  loop_control:
+    label: "{{ item.0.log_collect_host }}:{{ item.1.target_log_file }}"
+
+- name: ログ取得の時点で取得できなかったログをまとめる
+  ansible.builtin.set_fact:
+    put_missing_logs: "{{ put_missing_logs | default([]) + item.log_collect_missing | default([]) | map('regex_replace', '^', item.log_collect_host ~ ':') | map('regex_replace', '$', ' (対象ログが存在しない)') | list }}"
+  loop: "{{ put_hosts }}"
+  loop_control:
+    label: "{{ item.log_collect_host }}"
+
+- name: 保管期間日数が正しく渡されていることを確認する
+  ansible.builtin.assert:
+    that:
+      - VAR_syslog_retention_days | string is match('^[0-9]+$')
+      - VAR_syslog_retention_days | int >= 1
+    fail_msg: "保管期間日数が正しくありません: {{ VAR_syslog_retention_days }}（1以上の整数を指定してください）"
+    quiet: true
+
+- name: 格納先ごとの保管期間を決める（パラメータシートの保管期間日数を使う）
+  ansible.builtin.set_fact:
+    put_retention_by_dir: "{{ put_retention_by_dir | default({}) | combine({item: VAR_syslog_retention_days | int}) }}"
+  loop: "{{ put_items | default([]) | map(attribute='store_dir') | unique | list }}"
+
+- name: 配置するログが1つも無ければ異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "配置するログがありません。"
+      - "{{ put_missing_logs | default([]) }}"
+  when: put_items | default([]) | length == 0
+
+# --- 2. 格納先ディレクトリ存在確認・作成 ------------------------------------------
+- name: 格納先ディレクトリの存在を確認する（before）
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ put_retention_by_dir.keys() | list }}"
+  register: put_store_before
+
+- name: 格納先ディレクトリが無ければ作成する
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    mode: "{{ put_log_dir_mode }}"
+  loop: "{{ put_store_before.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+- name: 格納先がディレクトリであることを確認する（after）
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ put_retention_by_dir.keys() | list }}"
+  register: put_store_after
+
+- name: 格納先ディレクトリを検証する
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir
+    fail_msg: "格納先ディレクトリを用意できません: {{ item.item }}"
+    quiet: true
+  loop: "{{ put_store_after.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# --- 3. 日付フォルダ/ホスト名ディレクトリ作成 -------------------------------------
+- name: 日付フォルダ/ホスト名ディレクトリを作成する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "{{ put_log_dir_mode }}"
+  loop: "{{ put_items | map(attribute='run_dir') | unique | list }}"
+
+# --- 4. ログを配置 -------------------------------------------------------------
+- name: ログを日付フォルダに配置する
+  ansible.builtin.copy:
+    src: "{{ item.staged_path }}"
+    dest: "{{ item.dest }}"
+    mode: "0640"
+  loop: "{{ put_items }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+  register: put_copy
+  failed_when: false
+
+# --- 5. 配置確認（after） -------------------------------------------------------
+- name: Conductorディレクトリ側のログのサイズを取得する
+  ansible.builtin.stat:
+    path: "{{ item.staged_path }}"
+    get_checksum: false
+  loop: "{{ put_items }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+  register: put_staged_stat
+  delegate_to: localhost
+  become: false
+
+- name: 配置したログを確認する
+  ansible.builtin.stat:
+    path: "{{ item.dest }}"
+    get_checksum: false
+  loop: "{{ put_items }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+  register: put_dest_stat
+
+- name: 配置できたログと配置できなかったログを変数に格納する
+  ansible.builtin.set_fact:
+    put_stored_logs: "{{ put_stored_logs | default([]) + ([item.dest] if (ok | bool) else []) }}"
+    put_failed_logs: >-
+      {{ put_failed_logs | default([]) + ([] if (ok | bool) else [item.host ~ ':' ~ item.target_log_file
+         ~ ' (' ~ (put_copy.results[idx].msg | default('配置先にファイルが無い、またはサイズが一致しない')) ~ ')']) }}
+  vars:
+    ok: >-
+      {{ put_dest_stat.results[idx].stat.exists
+         and put_staged_stat.results[idx].stat.exists
+         and put_dest_stat.results[idx].stat.size == put_staged_stat.results[idx].stat.size }}
+  loop: "{{ put_items }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+
+# --- 6. ローテーション（最後に行う） ---------------------------------------------
+- name: 前回分の日付フォルダを探す
+  ansible.builtin.find:
+    paths: "{{ put_retention_by_dir.keys() | list }}"
+    file_type: directory
+    patterns: "{{ put_log_ts_dir_regex }}"
+    use_regex: true
+    recurse: false
+  register: put_prev_found
+
+- name: 今回分を除いた前回分の日付フォルダを決める
+  ansible.builtin.set_fact:
+    put_prev_dirs: "{{ put_prev_found.files | map(attribute='path') | reject('search', '/' ~ put_run_ts ~ '$') | sort | list }}"
+    put_python: "{{ ansible_python_interpreter | default(ansible_facts.discovered_interpreter_python) | default('/usr/bin/python3') }}"
+
+- name: 前回分の日付フォルダを zip 化する
+  ansible.builtin.command:
+    argv: ["{{ put_python }}", -m, zipfile, -c, "{{ item | basename }}.zip", "{{ item | basename }}"]
+    chdir: "{{ item | dirname }}"
+    creates: "{{ item }}.zip"
+  loop: "{{ put_prev_dirs }}"
+
+- name: 作成した zip が壊れていないか確認する
+  ansible.builtin.command:
+    argv: ["{{ put_python }}", -m, zipfile, -t, "{{ item }}.zip"]
+  loop: "{{ put_prev_dirs }}"
+  register: put_zip_test
+  changed_when: false
+  failed_when: false
+
+- name: zip 化できた前回分の日付フォルダを削除する
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ put_zip_test.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc == 0
+
+- name: 検証に失敗した zip を削除する（元のフォルダは残し、次回に作り直す）
+  ansible.builtin.file:
+    path: "{{ item.item }}.zip"
+    state: absent
+  loop: "{{ put_zip_test.results }}"
+  loop_control:
+    label: "{{ item.item }}.zip"
+  when: item.rc != 0
+
+- name: 格納先の世代（日付フォルダと zip）を一覧する
+  ansible.builtin.find:
+    paths: "{{ put_retention_by_dir.keys() | list }}"
+    file_type: any
+    patterns: "{{ put_log_ts_entry_regex }}"
+    use_regex: true
+    recurse: false
+  register: put_gen_found
+
+- name: 保管期間を過ぎた世代を洗い出す
+  ansible.builtin.set_fact:
+    put_expired: "{{ put_expired | default([]) + [item.path] }}"
+  vars:
+    entry_ts: "{{ (item.path | basename)[:14] }}"
+    age_days: >-
+      {{ ((put_run_ts | to_datetime(put_log_ts_py_format))
+          - (entry_ts | to_datetime(put_log_ts_py_format))).days }}
+  loop: "{{ put_gen_found.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when:
+    - entry_ts != put_run_ts
+    - age_days | int > put_retention_by_dir[item.path | dirname] | int
+
+- name: 保管期間を過ぎた世代を削除する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ put_expired | default([]) }}"
+
+# --- 7. 保管数チェック ----------------------------------------------------------
+- name: ローテーション後の世代を一覧する
+  ansible.builtin.find:
+    paths: "{{ put_retention_by_dir.keys() | list }}"
+    file_type: any
+    patterns: "{{ put_log_ts_entry_regex }}"
+    use_regex: true
+    recurse: false
+  register: put_gen_after
+
+- name: 保管期間を過ぎたのに残っている世代を洗い出す
+  ansible.builtin.set_fact:
+    put_over_retention: "{{ put_over_retention | default([]) + [item.path] }}"
+  vars:
+    entry_ts: "{{ (item.path | basename)[:14] }}"
+    age_days: >-
+      {{ ((put_run_ts | to_datetime(put_log_ts_py_format))
+          - (entry_ts | to_datetime(put_log_ts_py_format))).days }}
+  loop: "{{ put_gen_after.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: age_days | int > put_retention_by_dir[item.path | dirname] | int
+
+- name: 格納先ごとの保管中の世代をまとめる
+  ansible.builtin.set_fact:
+    put_generations: "{{ put_generations | default({}) | combine({item: (put_gen_after.files | map(attribute='path') | select('match', item ~ '/') | map('basename') | sort | list)}) }}"
+  loop: "{{ put_retention_by_dir.keys() | list }}"
+
+- name: 保管数が合っているか確認する（期限切れが残っていない・今回分がある）
+  ansible.builtin.assert:
+    that:
+      - put_over_retention | default([]) | length == 0
+      - put_run_ts in put_generations[item]
+    fail_msg: >-
+      保管数が合っていません（{{ item }}）。保管中: {{ put_generations[item] }} /
+      期限切れで残っている世代: {{ put_over_retention | default([]) }}
+    quiet: true
+  loop: "{{ put_retention_by_dir.keys() | list }}"
+
+# --- 8. 結果出力 ---------------------------------------------------------------
+- name: 取得したログと取得できなかったログを出力する
+  ansible.builtin.debug:
+    msg:
+      - "実行時刻: {{ put_run_ts }}（保管期間日数: {{ VAR_syslog_retention_days }}）"
+      - "取得したログファイル（{{ put_stored_logs | default([]) | length }}件）:"
+      - "{{ put_stored_logs | default([]) }}"
+      - "取得できなかったログファイル（{{ (put_missing_logs | default([]) + put_failed_logs | default([])) | length }}件）:"
+      - "{{ put_missing_logs | default([]) + put_failed_logs | default([]) }}"
+      - "zip化した前回分: {{ put_zip_test.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | map('regex_replace', '$', '.zip') | list }}"
+      - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ put_zip_test.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+      - "保管期間超過で削除: {{ put_expired | default([]) }}"
+      - "保管中の世代: {{ put_generations }}"
