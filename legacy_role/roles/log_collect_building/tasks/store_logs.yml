@@ -1,0 +1,278 @@
+---
+# ===========================================================================
+# 種別: ファイル配置・世代管理（ログ格納）
+# 対象: exastro-sv（ログ格納先サーバ / Movement2）
+# モジュール: ansible.builtin.assert / set_fact / fail / command / stat / file / find
+#             / copy / debug
+# ---------------------------------------------------------------------------
+# 処理（フロー図の水色部分）:
+#   1. Conductorディレクトリの変数ファイル読み込み
+#   2. 格納先ディレクトリ存在確認 → 無ければ作成
+#   3. 格納先に 実行時刻(YYYYMMDD_HHMMSS)/ホスト名 ディレクトリを作成
+#   4. 前回分ディレクトリを zip 化（zip 検証OKなら元ディレクトリを削除、NGなら zip を消して次回再作成）
+#   5. ログファイルを実行時刻ディレクトリに配置
+#   6. ログファイルが格納されているか確認 → 失敗分は変数に格納（異常終了にはしない）
+#   7. 保管期間が過ぎたディレクトリ（zip）を削除
+#   8. 取得したログファイルパスと格納に失敗したログファイルを出力
+#
+# 変数:
+#   VAR_store_dir_mode … パラメータシート「ログ格納先サーバ」の「格納ディレクトリの権限」
+#
+# 配置先: <ログ格納先>/<実行時刻>/<ホスト名>/<ファイル名>
+#   例) /var/log_collect/20261202_151200/web01/messages
+#   元のディレクトリ構成は残さず、ファイルだけを置く。同じ格納先に同じファイル名の
+#   ログがあると上書きになるため、Movement1 で同名ログを検出して異常終了させている。
+#
+# 保管期間:
+#   実行時刻ディレクトリ名（YYYYMMDD_HHMMSS）の日時と今回の実行時刻の差が
+#   保管期間（日）を超えたものを削除する。同じ格納先に異なる保管期間の行がある場合は
+#   最も長い保管期間を採用する（短い方に合わせて他のログまで消さないため）。
+#
+# 冪等性:
+#   本Movementは「実行のたびに新しい世代を作る」処理のため、2回目の実行でも
+#   実行時刻ディレクトリの作成・前回分の zip 化が発生する（changed=0 にはならない）。
+#   個々のタスクは creates / state 指定で二重実行しても壊れないようにしている。
+#
+# zip 化は外部コレクションに依存しないよう、対象ホストの Python 標準ライブラリ
+# （python -m zipfile）で行う。
+# ===========================================================================
+
+# --- 1. 変数ファイル読み込み ---------------------------------------------------
+- name: Conductorディレクトリ（予約変数）が渡されていることを確認する
+  ansible.builtin.assert:
+    that:
+      - __conductor_workflowdir__ is defined
+      - __conductor_workflowdir__ | length > 0
+    fail_msg: >-
+      __conductor_workflowdir__ が未定義です。本Movementは Conductor から実行してください。
+    quiet: true
+
+- name: Conductorディレクトリの変数ファイル一覧を取得する
+  ansible.builtin.set_fact:
+    stage_root: "{{ __conductor_workflowdir__ }}/log_collect"
+    vars_files: "{{ lookup('ansible.builtin.fileglob', __conductor_workflowdir__ ~ '/log_collect/vars/*.yml', wantlist=True) | sort }}"
+
+- name: 変数ファイルが無ければ異常終了する
+  ansible.builtin.fail:
+    msg: >-
+      {{ stage_root }}/vars に変数ファイルがありません。
+      Movement1（log_collect_gatherings）が正常終了しているか確認してください。
+  when: vars_files | length == 0
+
+- name: Conductorディレクトリの変数ファイルを読み込む
+  ansible.builtin.set_fact:
+    collect_hosts: "{{ collect_hosts | default([]) + [lookup('ansible.builtin.file', item) | from_yaml] }}"
+  loop: "{{ vars_files }}"
+
+- name: 実行時刻を取得する（格納先サーバの時刻）
+  ansible.builtin.command:
+    argv: [date, "{{ log_collect_ts_date_format }}"]
+  register: run_ts_result
+  changed_when: false
+
+- name: 配置するログの一覧を組み立てる
+  ansible.builtin.set_fact:
+    run_ts: "{{ run_ts_result.stdout | trim }}"
+    store_items: >-
+      {{ store_items | default([]) + [item.1 | combine({
+           'host': item.0.log_collect_host,
+           'run_dir': item.1.log_store_dir ~ '/' ~ (run_ts_result.stdout | trim) ~ '/' ~ item.0.log_collect_host,
+           'dest': item.1.log_store_dir ~ '/' ~ (run_ts_result.stdout | trim) ~ '/' ~ item.0.log_collect_host ~ '/' ~ (item.1.target_log_file | basename)
+         })] }}
+  loop: "{{ collect_hosts | subelements('log_collect_items') }}"
+  loop_control:
+    label: "{{ item.0.log_collect_host }}:{{ item.1.target_log_file }}"
+
+- name: 格納先ごとの保管期間（最も長いもの）を求める
+  ansible.builtin.set_fact:
+    retention_by_dir: >-
+      {{ retention_by_dir | default({}) | combine({item: (store_items
+           | selectattr('log_store_dir', 'equalto', item)
+           | map(attribute='retention_days') | map('int') | max)}) }}
+  loop: "{{ store_items | map(attribute='log_store_dir') | unique | list }}"
+
+# --- 2. 格納先ディレクトリ存在確認・作成 ------------------------------------------
+- name: 格納先ディレクトリの存在を確認する（before）
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ retention_by_dir.keys() | list }}"
+  register: store_dir_before
+
+- name: 格納先ディレクトリが無ければ作成する
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    mode: "{{ VAR_store_dir_mode }}"
+  loop: "{{ store_dir_before.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+- name: 格納先がディレクトリであることを確認する（after）
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ retention_by_dir.keys() | list }}"
+  register: store_dir_after
+
+- name: 格納先ディレクトリを検証する
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir
+    fail_msg: "格納先ディレクトリを用意できません: {{ item.item }}"
+    quiet: true
+  loop: "{{ store_dir_after.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# --- 3. 実行時刻/ホスト名ディレクトリ作成 ----------------------------------------
+- name: 実行時刻/ホスト名ディレクトリを作成する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "{{ VAR_store_dir_mode }}"
+  loop: "{{ store_items | map(attribute='run_dir') | unique | list }}"
+
+# --- 4. 前回分ディレクトリを zip 化 ----------------------------------------------
+- name: 前回分の実行時刻ディレクトリを探す
+  ansible.builtin.find:
+    paths: "{{ retention_by_dir.keys() | list }}"
+    file_type: directory
+    patterns: "{{ log_collect_ts_dir_regex }}"
+    use_regex: true
+    recurse: false
+  register: prev_dirs_found
+
+- name: 今回分を除いた前回分ディレクトリを決める
+  ansible.builtin.set_fact:
+    prev_dirs: "{{ prev_dirs_found.files | map(attribute='path') | reject('search', '/' ~ run_ts ~ '$') | sort | list }}"
+    zip_python: "{{ ansible_python_interpreter | default(ansible_facts.discovered_interpreter_python) | default('/usr/bin/python3') }}"
+
+- name: 前回分ディレクトリを zip 化する
+  ansible.builtin.command:
+    argv: ["{{ zip_python }}", -m, zipfile, -c, "{{ item | basename }}.zip", "{{ item | basename }}"]
+    chdir: "{{ item | dirname }}"
+    creates: "{{ item }}.zip"
+  loop: "{{ prev_dirs }}"
+
+- name: 作成した zip が壊れていないか確認する
+  ansible.builtin.command:
+    argv: ["{{ zip_python }}", -m, zipfile, -t, "{{ item }}.zip"]
+  loop: "{{ prev_dirs }}"
+  register: zip_test
+  changed_when: false
+  failed_when: false
+
+- name: zip 化できた前回分ディレクトリを削除する
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ zip_test.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc == 0
+
+- name: 検証に失敗した zip を削除する（元ディレクトリは残し、次回に作り直す）
+  ansible.builtin.file:
+    path: "{{ item.item }}.zip"
+    state: absent
+  loop: "{{ zip_test.results }}"
+  loop_control:
+    label: "{{ item.item }}.zip"
+  when: item.rc != 0
+
+# --- 5. ログファイルを実行時刻ディレクトリに配置 -----------------------------------
+- name: ログファイルを実行時刻ディレクトリに配置する
+  ansible.builtin.copy:
+    src: "{{ item.staged_path }}"
+    dest: "{{ item.dest }}"
+    mode: "0640"
+  loop: "{{ store_items }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+  register: store_copy
+  failed_when: false
+
+# --- 6. 格納確認 ---------------------------------------------------------------
+- name: Conductorディレクトリ側のログのサイズを取得する
+  ansible.builtin.stat:
+    path: "{{ item.staged_path }}"
+    get_checksum: false
+  loop: "{{ store_items }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+  register: staged_stat
+  delegate_to: localhost
+  become: false
+
+- name: 格納先のログを確認する（after）
+  ansible.builtin.stat:
+    path: "{{ item.dest }}"
+    get_checksum: false
+  loop: "{{ store_items }}"
+  loop_control:
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+  register: stored_stat
+
+- name: 格納できたログと格納に失敗したログを変数に格納する
+  ansible.builtin.set_fact:
+    stored_logs: >-
+      {{ stored_logs | default([]) + ([item.dest] if (ok | bool) else []) }}
+    failed_logs: >-
+      {{ failed_logs | default([]) + ([] if (ok | bool) else [item.host ~ ':' ~ item.target_log_file
+         ~ ' (' ~ (store_copy.results[idx].msg | default('格納先にファイルが無い、またはサイズが一致しない')) ~ ')']) }}
+  vars:
+    ok: >-
+      {{ stored_stat.results[idx].stat.exists
+         and staged_stat.results[idx].stat.exists
+         and stored_stat.results[idx].stat.size == staged_stat.results[idx].stat.size }}
+  loop: "{{ store_items }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.host }}:{{ item.target_log_file }}"
+
+# --- 7. 保管期間が過ぎたディレクトリを削除 ----------------------------------------
+- name: 格納先の実行時刻ディレクトリと zip を一覧する
+  ansible.builtin.find:
+    paths: "{{ retention_by_dir.keys() | list }}"
+    file_type: any
+    patterns: "{{ log_collect_ts_entry_regex }}"
+    use_regex: true
+    recurse: false
+  register: generations_found
+
+- name: 保管期間を過ぎたディレクトリ（zip）を洗い出す
+  ansible.builtin.set_fact:
+    expired_entries: "{{ expired_entries | default([]) + [item.path] }}"
+  vars:
+    entry_ts: "{{ (item.path | basename)[:15] }}"
+    age_days: >-
+      {{ ((run_ts | to_datetime(log_collect_ts_py_format))
+          - (entry_ts | to_datetime(log_collect_ts_py_format))).days }}
+  loop: "{{ generations_found.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when:
+    - entry_ts != run_ts
+    - age_days | int > retention_by_dir[item.path | dirname] | int
+
+- name: 保管期間を過ぎたディレクトリ（zip）を削除する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ expired_entries | default([]) }}"
+
+# --- 8. 結果出力 ---------------------------------------------------------------
+- name: 取得したログファイルパスと格納に失敗したログファイルを出力する
+  ansible.builtin.debug:
+    msg:
+      - "実行時刻: {{ run_ts }}"
+      - "取得したログファイル（{{ stored_logs | default([]) | length }}件）:"
+      - "{{ stored_logs | default([]) }}"
+      - "格納に失敗したログファイル（{{ failed_logs | default([]) | length }}件）:"
+      - "{{ failed_logs | default([]) }}"
+      - "zip化した前回分: {{ zip_test.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | map('regex_replace', '$', '.zip') | list }}"
+      - "zip化に失敗した前回分（元のディレクトリを残し、次回に再作成）: {{ zip_test.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+      - "保管期間超過で削除: {{ expired_entries | default([]) }}"

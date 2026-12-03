@@ -1,0 +1,24 @@
+---
+# ===========================================================================
+# log_collect_building（Movement2: exastro-sv へのログ配置・前回分zip化・保管期間管理）
+# ---------------------------------------------------------------------------
+# 対象ログ・格納先・保管期間は、Movement1 が Conductorディレクトリに置いた
+# 変数ファイル（{{ __conductor_workflowdir__ }}/log_collect/vars/<ホスト名>.yml）から読む。
+#
+# パラメータシート「ログ格納先サーバ」（ホスト単位・バンドルOFF）由来の変数:
+#   VAR_store_dir_mode … 格納ディレクトリの権限（このシートで exastro-sv を
+#                        Movement2 の作業対象ホストにする役目も持つ）
+# ===========================================================================
+
+# 格納ディレクトリ（格納先・実行時刻・ホスト名ディレクトリ）の権限
+VAR_store_dir_mode: "0750"
+
+# --- 以下はロール内部の固定値（Exastroの代入値自動登録の対象外） ---
+
+# 実行時刻ディレクトリ名の書式（date コマンド書式 / Python strptime 書式）
+log_collect_ts_date_format: "+%Y%m%d_%H%M%S"
+log_collect_ts_py_format: "%Y%m%d_%H%M%S"
+
+# 実行時刻ディレクトリ・zip を見分ける正規表現（find の patterns 用）
+log_collect_ts_dir_regex: '^[0-9]{8}_[0-9]{6}$'
+log_collect_ts_entry_regex: '^[0-9]{8}_[0-9]{6}(\.zip)?$'

@@ -1,0 +1,170 @@
+---
+# ===========================================================================
+# 種別: 情報取得（ログファイルの存在確認と取得）
+# 対象: 採取対象の Linux ホスト（Movement1）
+# モジュール: ansible.builtin.assert / stat / fail / fetch / file / copy / debug
+# ---------------------------------------------------------------------------
+# 処理:
+#   1. 入力チェック（Conductorディレクトリが渡されているか、3リストの行数が揃っているか、
+#      同じ格納先に同じファイル名のログが無いか）
+#   2. 対象ログの存在確認 → 1つでも無ければ一覧を出して異常終了
+#   3. ログファイルを Conductorディレクトリへ取得（fetch）
+#        {{ __conductor_workflowdir__ }}/log_collect/files/<ホスト名>/<元の絶対パス>
+#   4. 変数ファイルを Conductorディレクトリへ格納
+#        {{ __conductor_workflowdir__ }}/log_collect/vars/<ホスト名>.yml
+#
+# 変数（パラメータシート「ログ採取設定」由来・複数具体値変数）:
+#   VAR_target_log_files … 対象ログファイル
+#   VAR_log_store_dirs   … ログ格納先
+#   VAR_retention_days   … 保管期間（日）
+#   __conductor_workflowdir__ … Exastro予約変数（Conductorインスタンス単位の共有ディレクトリ）
+#
+# 冪等性:
+#   fetch はチェックサムが同じなら changed にならない。変数ファイルも内容が同じなら
+#   changed にならない（copy の content 比較）。ログが更新されていれば取り直す。
+# ===========================================================================
+
+# --- 1. 入力チェック -----------------------------------------------------------
+- name: Conductorディレクトリ（予約変数）が渡されていることを確認する
+  ansible.builtin.assert:
+    that:
+      - __conductor_workflowdir__ is defined
+      - __conductor_workflowdir__ | length > 0
+    fail_msg: >-
+      __conductor_workflowdir__ が未定義です。本Movementは Conductor から実行してください。
+    quiet: true
+
+- name: パラメータシートの3項目の行数が揃っていることを確認する
+  ansible.builtin.assert:
+    that:
+      - VAR_target_log_files | length > 0
+      - VAR_target_log_files | length == VAR_log_store_dirs | length
+      - VAR_target_log_files | length == VAR_retention_days | length
+    fail_msg: >-
+      パラメータシート「ログ採取設定」の行数が揃っていません
+      （対象ログファイル={{ VAR_target_log_files | length }}行 /
+      ログ格納先={{ VAR_log_store_dirs | length }}行 /
+      保管期間={{ VAR_retention_days | length }}行）。
+    quiet: true
+
+- name: 格納先ごとのファイル名を組み立てる（同名チェック用）
+  ansible.builtin.set_fact:
+    store_keys: >-
+      {{ VAR_log_store_dirs | map('regex_replace', '/+$', '')
+         | zip(VAR_target_log_files | map('basename'))
+         | map('join', '/') | list }}
+
+- name: 同じ格納先に同じファイル名のログがあれば異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "同じ格納先に同じファイル名のログがあります（{{ inventory_hostname }}）。格納時に上書きされるため中止します。"
+      - "{{ VAR_target_log_files | zip(store_keys) | selectattr('1', 'in', dup_keys) | map('first') | list }}"
+  vars:
+    dup_keys: >-
+      {% set d = [] %}{% for k in store_keys %}{% if (store_keys | select('equalto', k) | list | length) > 1 and k not in d %}{% set _ = d.append(k) %}{% endif %}{% endfor %}{{ d }}
+  when: (store_keys | unique | list | length) < (store_keys | length)
+
+- name: ログ採取の作業ディレクトリ名を決める
+  ansible.builtin.set_fact:
+    stage_root: "{{ __conductor_workflowdir__ }}/log_collect"
+
+# --- 2. 対象ログ存在確認（before） ----------------------------------------------
+- name: 対象ログファイルの存在を確認する
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: "{{ VAR_target_log_files }}"
+  register: log_stat
+
+- name: 存在しない（または通常ファイルでない）対象ログを洗い出す
+  ansible.builtin.set_fact:
+    missing_logs: >-
+      {{ log_stat.results
+         | rejectattr('stat.exists')
+         | map(attribute='item') | list
+       + log_stat.results
+         | selectattr('stat.exists')
+         | rejectattr('stat.isreg')
+         | map(attribute='item') | list }}
+
+- name: 対象ログが存在しないメッセージを出して異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "対象ログが存在しません（{{ inventory_hostname }}）。ログ採取を中止します。"
+      - "{{ missing_logs }}"
+  when: missing_logs | length > 0
+
+# --- 3. Conductorディレクトリへログファイルを格納 --------------------------------
+- name: Conductorディレクトリにログ採取用のディレクトリを作成する
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ stage_root }}/files"
+    - "{{ stage_root }}/vars"
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: ログファイルをConductorディレクトリへ取得する
+  ansible.builtin.fetch:
+    src: "{{ item }}"
+    dest: "{{ stage_root }}/files/"
+    flat: false
+    fail_on_missing: true
+  loop: "{{ VAR_target_log_files }}"
+  register: log_fetch
+
+# --- 4. 変数ファイルを格納 -----------------------------------------------------
+- name: 変数ファイルに書く内容を組み立てる
+  ansible.builtin.set_fact:
+    stage_items: >-
+      {{ stage_items | default([]) + [{
+           'target_log_file': item.0,
+           'staged_path': log_fetch.results[idx].dest,
+           'log_store_dir': item.1 | regex_replace('/+$', ''),
+           'retention_days': item.2 | int
+         }] }}
+  loop: "{{ VAR_target_log_files | zip(VAR_log_store_dirs, VAR_retention_days) | list }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.0 }}"
+
+- name: ファイル名・格納先・保管期間を記載した変数ファイルを格納する
+  ansible.builtin.copy:
+    dest: "{{ stage_root }}/vars/{{ inventory_hostname }}.yml"
+    content: |
+      # log_collect_gatherings が作成（Movement2 が読み込む）
+      {{ {'log_collect_host': inventory_hostname, 'log_collect_items': stage_items} | to_nice_yaml(indent=2) }}
+    mode: "0644"
+  delegate_to: localhost
+  become: false
+
+# --- 5. 事後確認（after）とエビデンス --------------------------------------------
+- name: 取得したログファイルがConductorディレクトリにあることを確認する
+  ansible.builtin.stat:
+    path: "{{ item.staged_path }}"
+    get_checksum: false
+  loop: "{{ stage_items }}"
+  loop_control:
+    label: "{{ item.target_log_file }}"
+  register: staged_stat
+  delegate_to: localhost
+  become: false
+
+- name: 取得結果を検証する
+  ansible.builtin.assert:
+    that:
+      - staged_stat.results | rejectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      Conductorディレクトリへの格納に失敗したログがあります:
+      {{ staged_stat.results | rejectattr('stat.exists') | map(attribute='item.target_log_file') | list }}
+    quiet: true
+
+- name: Conductorディレクトリへの格納結果を出力する
+  ansible.builtin.debug:
+    msg:
+      - "ホスト: {{ inventory_hostname }}"
+      - "変数ファイル: {{ stage_root }}/vars/{{ inventory_hostname }}.yml"
+      - "{{ stage_items }}"
