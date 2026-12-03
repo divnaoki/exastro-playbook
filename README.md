@@ -85,6 +85,8 @@ Movement 間のデータ受け渡しには、Exastro の予約変数 `__conducto
 
 ## 使い方
 
+Exastro に登録した内容（パラメータシート・Movement・代入値自動登録設定・Conductor）と、API での登録方法は [docs/exastro_registration.md](docs/exastro_registration.md) にまとめています。
+
 1. 2つのロールを zip にまとめ、Exastro の「Ansible Legacy Role」→「ロールパッケージ管理」に登録します。
 2. Movement を2つ作成し、それぞれに `log_collect_gatherings` と `log_collect_building` を紐付けます。
 3. パラメータシート「ログ採取設定」「ログ格納先サーバ」を作成し、代入値自動登録設定で上の変数に紐付けます。
