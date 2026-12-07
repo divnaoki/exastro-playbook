@@ -9,11 +9,17 @@
 #   1. Conductorディレクトリの変数ファイルを読み込み、格納先パスを取得する
 #   2. 格納先ディレクトリ（日付フォルダの親）があるか確認し、無ければ作る
 #   3. <格納先>/<YYYYMMDDHHMMSS>/<ホスト名>/ を作る
-#   4. ログを配置する（失敗分は記録し、異常終了にはしない）
+#   4. ログを配置する（失敗分は記録して続行し、9 で異常終了にする）
 #   5. 配置できたか確認する（存在とサイズ）
 #   6. ローテーション（最後に行う）: 前回分の世代を zip 化し、保管期間を過ぎた世代を削除する
 #   7. 保管数チェック: 保管期間を過ぎた世代が残っていないこと、今回分があることを確認する
 #   8. 結果を出力する
+#   9. 取得できなかったログ・格納できなかったログが1件でもあれば、一覧を出して異常終了する
+#
+# エラーハンドリング:
+#   取得側で取得できなかったログ（変数ファイルの log_collect_missing。理由付き）と、
+#   本ロールで格納できなかったログがあっても、配置できるログはすべて配置し、ローテーションまで
+#   行ってから最後に異常終了する（障害時に取得できた分のログを残すため）。
 #
 # 配置先: <格納先ディレクトリパス>/<YYYYMMDDHHMMSS>/<ホスト名>/<ログファイル名>
 #   例) /var/log_collect/app_service/20261203130000/web01/app.log
@@ -80,7 +86,7 @@
 
 - name: ログ取得の時点で取得できなかったログをまとめる
   ansible.builtin.set_fact:
-    put_missing_logs: "{{ put_missing_logs | default([]) + item.log_collect_missing | default([]) | map('regex_replace', '^', item.log_collect_host ~ ':') | map('regex_replace', '$', ' (対象ログが存在しない)') | list }}"
+    put_missing_logs: "{{ put_missing_logs | default([]) + item.log_collect_missing | default([]) | map('regex_replace', '^', item.log_collect_host ~ ':') | list }}"
   loop: "{{ put_hosts }}"
   loop_control:
     label: "{{ item.log_collect_host }}"
@@ -187,7 +193,8 @@
     put_stored_logs: "{{ put_stored_logs | default([]) + ([item.dest] if (ok | bool) else []) }}"
     put_failed_logs: >-
       {{ put_failed_logs | default([]) + ([] if (ok | bool) else [item.host ~ ':' ~ item.target_log_file
-         ~ ' (' ~ (put_copy.results[idx].msg | default('配置先にファイルが無い、またはサイズが一致しない')) ~ ')']) }}
+         ~ ' → ' ~ item.dest
+         ~ ' (格納に失敗: ' ~ (put_copy.results[idx].msg | default('配置先にファイルが無い、またはサイズが一致しない')) ~ ')']) }}
   vars:
     ok: >-
       {{ put_dest_stat.results[idx].stat.exists
@@ -320,11 +327,25 @@
   ansible.builtin.debug:
     msg:
       - "実行時刻: {{ put_run_ts }}（保管期間日数: {{ VAR_syslog_retention_days }}）"
-      - "取得したログファイル（{{ put_stored_logs | default([]) | length }}件）:"
+      - "格納したログファイル（{{ put_stored_logs | default([]) | length }}件）:"
       - "{{ put_stored_logs | default([]) }}"
-      - "取得できなかったログファイル（{{ (put_missing_logs | default([]) + put_failed_logs | default([])) | length }}件）:"
-      - "{{ put_missing_logs | default([]) + put_failed_logs | default([]) }}"
+      - "取得できなかったログファイル（{{ put_missing_logs | default([]) | length }}件）:"
+      - "{{ put_missing_logs | default([]) }}"
+      - "格納できなかったログファイル（{{ put_failed_logs | default([]) | length }}件）:"
+      - "{{ put_failed_logs | default([]) }}"
       - "zip化した前回分: {{ put_zip_test.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | map('regex_replace', '$', '.zip') | list }}"
       - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ put_zip_test.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
       - "保管期間超過で削除: {{ put_expired | default([]) }}"
       - "保管中の世代: {{ put_generations }}"
+
+# --- 9. 取得・格納の失敗を異常終了として報告 ----------------------------------------
+- name: 取得できなかったログ・格納できなかったログがあれば異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "取得または格納できなかったログがあります（取得できなかった: {{ put_missing_logs | default([]) | length }}件 / 格納できなかった: {{ put_failed_logs | default([]) | length }}件）。"
+      - "格納できたログは {{ put_stored_logs | default([]) | length }}件、配置先の日付フォルダは {{ put_run_ts }} です。"
+      - "取得できなかったログ（障害対象ホスト上のパス）:"
+      - "{{ put_missing_logs | default([]) }}"
+      - "格納できなかったログ（syslogサーバ上の配置先）:"
+      - "{{ put_failed_logs | default([]) }}"
+  when: (put_missing_logs | default([]) | length) + (put_failed_logs | default([]) | length) > 0

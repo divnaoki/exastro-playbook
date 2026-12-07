@@ -9,6 +9,10 @@
 #   - 存在確認は ansible.windows.win_stat で行う
 #   - ファイル名は Windows のパス（C:\...）から win_basename で取り出す
 #   - 同名チェックは大文字・小文字を区別しない（Windows のファイル名の扱いに合わせる）
+#   - 取得できないログの判定は「存在しない」「ディレクトリ」の2つ
+#
+# エラーハンドリングも RHEL と同じ。一部のログが取得できなくても本Movementは正常終了し、
+# 取得できなかったログ（理由付き）を変数ファイルで put_log に渡して、put_log の最後で異常終了する。
 #
 # 取得先: {{ __conductor_workflowdir__ }}/log_collect_auto/files/<ホスト名>/<連番>_<ファイル名>
 # 変数ファイル: {{ __conductor_workflowdir__ }}/log_collect_auto/vars/<ホスト名>.yml
@@ -75,15 +79,21 @@
   ansible.builtin.set_fact:
     app_found_rows: "{{ app_src_stat.results | selectattr('stat.exists') | rejectattr('stat.isdir') | map(attribute='item') | list }}"
 
-- name: 取得できないログを洗い出す
+- name: 取得できないログ（存在しない、またはディレクトリ）を理由付きで洗い出す
   ansible.builtin.set_fact:
-    app_missing_logs: "{{ app_rows | map(attribute='target_log_file') | difference(app_found_rows | map(attribute='target_log_file')) }}"
+    app_missing_logs: >-
+      {{ app_missing_logs | default([]) + [item.item.target_log_file ~ ' ('
+           ~ ('ディレクトリのため取得できない' if item.stat.exists else '対象ログが存在しない') ~ ')'] }}
+  loop: "{{ app_src_stat.results | rejectattr('stat.exists') | list
+            + (app_src_stat.results | selectattr('stat.exists') | selectattr('stat.isdir') | list) }}"
+  loop_control:
+    label: "{{ item.item.target_log_file }}"
 
 - name: 対象ログが1つも無ければ異常終了する
   ansible.builtin.fail:
     msg:
       - "対象ログが1つもありません（{{ inventory_hostname }}）。ログ取得を中止します。"
-      - "{{ app_missing_logs }}"
+      - "{{ app_missing_logs | default([]) }}"
   when: app_found_rows | length == 0
 
 # --- 3. Conductorディレクトリへ取得 ---------------------------------------------
@@ -109,48 +119,62 @@
     label: "{{ item.target_log_file }}"
   register: app_fetch
 
-# --- 4. 変数ファイルを格納 -----------------------------------------------------
-- name: 変数ファイルに書く内容を組み立てる
+# --- 4. 取得確認（after） --------------------------------------------------------
+- name: 取得したログが Conductorディレクトリにあることを確認する
+  ansible.builtin.stat:
+    path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+    get_checksum: false
+  loop: "{{ app_found_rows }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.target_log_file }}"
+  register: app_staged_stat
+  delegate_to: localhost
+
+- name: 取得できたログと取得に失敗したログ（理由付き）を分ける
   ansible.builtin.set_fact:
     app_stage_items: >-
-      {{ app_stage_items | default([]) + [item | combine({
-           'staged_path': app_stage_root ~ '/files/' ~ inventory_hostname ~ '/' ~ idx ~ '_' ~ item.file_name
-         })] }}
+      {{ app_stage_items | default([]) + ([item | combine({'staged_path': staged_path})] if fetched | bool else []) }}
+    app_fetch_failed: >-
+      {{ app_fetch_failed | default([]) + ([] if fetched | bool else [item.target_log_file ~ ' (取得に失敗: '
+           ~ (app_fetch.results[idx].msg | default('Conductorディレクトリにファイルが無い')) ~ ')']) }}
+  vars:
+    staged_path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+    fetched: "{{ app_staged_stat.results[idx].stat.exists }}"
   loop: "{{ app_found_rows }}"
   loop_control:
     index_var: idx
     label: "{{ item.target_log_file }}"
 
-- name: 配置先パスを書いた変数ファイルを Conductorディレクトリへ置く
+- name: 取得できなかったログをまとめる
+  ansible.builtin.set_fact:
+    app_not_collected: "{{ app_missing_logs | default([]) + app_fetch_failed | default([]) }}"
+
+- name: ログが1つも取得できなければ異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "ログを1つも取得できませんでした（{{ inventory_hostname }}）。ログ取得を中止します。"
+      - "取得できなかったログ（{{ app_not_collected | length }}件）:"
+      - "{{ app_not_collected }}"
+  when: app_stage_items | default([]) | length == 0
+
+# --- 5. 変数ファイルを格納 -----------------------------------------------------
+- name: 配置先パスと取得できなかったログを書いた変数ファイルを Conductorディレクトリへ置く
   ansible.builtin.copy:
     dest: "{{ app_stage_root }}/vars/{{ inventory_hostname }}.yml"
     content: |
       # get_app_service_log（Windows）が作成。put_log が読み込む
       {{ {'log_collect_host': inventory_hostname,
           'log_collect_items': app_stage_items,
-          'log_collect_missing': app_missing_logs} | to_nice_yaml(indent=2) }}
+          'log_collect_missing': app_not_collected} | to_nice_yaml(indent=2) }}
     mode: "0644"
   delegate_to: localhost
-
-# --- 5. 事後確認（after） --------------------------------------------------------
-- name: 取得したログが Conductorディレクトリにあることを確認する
-  ansible.builtin.stat:
-    path: "{{ item.staged_path }}"
-    get_checksum: false
-  loop: "{{ app_stage_items }}"
-  loop_control:
-    label: "{{ item.target_log_file }}"
-  register: app_staged_stat
-  delegate_to: localhost
-
-- name: 取得できなかったログを洗い出す
-  ansible.builtin.set_fact:
-    app_fetch_failed: "{{ app_staged_stat.results | rejectattr('stat.exists') | map(attribute='item.target_log_file') | list }}"
 
 - name: 取得結果を出力する
   ansible.builtin.debug:
     msg:
       - "ホスト: {{ inventory_hostname }}"
       - "変数ファイル: {{ app_stage_root }}/vars/{{ inventory_hostname }}.yml"
-      - "取得したログ（{{ (app_stage_items | length) - (app_fetch_failed | length) }}件）: {{ app_stage_items | map(attribute='target_log_file') | difference(app_fetch_failed) }}"
-      - "取得できなかったログ（{{ (app_missing_logs + app_fetch_failed) | length }}件）: {{ app_missing_logs + app_fetch_failed }}"
+      - "取得したログ（{{ app_stage_items | length }}件）: {{ app_stage_items | map(attribute='target_log_file') | list }}"
+      - "取得できなかったログ（{{ app_not_collected | length }}件）: {{ app_not_collected }}"
+      - "{{ '取得できなかったログは格納（put_log）の最後で異常終了として報告します。' if app_not_collected | length > 0 else '' }}"
