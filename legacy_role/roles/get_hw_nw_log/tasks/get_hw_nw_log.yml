@@ -7,15 +7,21 @@
 # ---------------------------------------------------------------------------
 # 処理:
 #   1. 入力チェック（3リストの行数、同じ格納先での同名ファイル）
-#   2. 対象ログの存在確認（無いログは「取得できなかったログ」に記録して続行。
+#   2. 対象ログの存在確認（無いログは理由付きで「取得できなかったログ」に記録して続行。
 #      1つも無ければ異常終了）
 #   3. 格納先ディレクトリ（日付フォルダの親）があるか確認し、無ければ作る
 #   4. <格納先>/<YYYYMMDDHHMMSS>/<ホスト名>/ を作る
-#   5. 対象ログを配置する（失敗分は記録し、異常終了にはしない）
+#   5. 対象ログを配置する（失敗分は記録して続行し、10 で異常終了にする）
 #   6. 配置できたか確認する（存在とサイズ）
 #   7. ローテーション（最後に行う）: 前回分の世代を zip 化し、保管期間を過ぎた世代を削除する
 #   8. 保管数チェック: 保管期間を過ぎた世代が残っていないこと、今回分があることを確認する
 #   9. 結果を出力する
+#  10. 取得できなかったログ・格納できなかったログが1件でもあれば、一覧を出して異常終了する
+#
+# エラーハンドリング:
+#   一部のログが無い・格納に失敗しても、配置できるログはすべて配置し、ローテーションまで
+#   行ってから最後に異常終了する（障害時に取得できた分のログを残すため）。
+#   get_app_service_log / put_log と同じ方針（2026-12-07）。
 #
 # 変数（パラメータシート「HW_NW障害ログ収集設定」由来・複数具体値変数）:
 #   VAR_target_log_file_paths … 取得対象ログファイルパス
@@ -88,15 +94,21 @@
   ansible.builtin.set_fact:
     hw_nw_found_rows: "{{ hw_nw_src_stat.results | selectattr('stat.exists') | selectattr('stat.isreg') | map(attribute='item') | list }}"
 
-- name: 取得できないログ（存在しない、または通常ファイルでない）を洗い出す
+- name: 取得できないログ（存在しない、または通常ファイルでない）を理由付きで洗い出す
   ansible.builtin.set_fact:
-    hw_nw_missing_logs: "{{ hw_nw_rows | map(attribute='target_log_file') | difference(hw_nw_found_rows | map(attribute='target_log_file')) }}"
+    hw_nw_missing_logs: >-
+      {{ hw_nw_missing_logs | default([]) + [item.item.target_log_file ~ ' ('
+           ~ ('通常ファイルではない' if item.stat.exists else '対象ログが存在しない') ~ ')'] }}
+  loop: "{{ hw_nw_src_stat.results | rejectattr('stat.exists') | list
+            + (hw_nw_src_stat.results | selectattr('stat.exists') | rejectattr('stat.isreg') | list) }}"
+  loop_control:
+    label: "{{ item.item.target_log_file }}"
 
 - name: 対象ログが1つも無ければ異常終了する
   ansible.builtin.fail:
     msg:
       - "対象ログが1つもありません（{{ inventory_hostname }}）。ログ取得を中止します。"
-      - "{{ hw_nw_missing_logs }}"
+      - "{{ hw_nw_missing_logs | default([]) }}"
   when: hw_nw_found_rows | length == 0
 
 - name: 実行時刻を取得する（syslogサーバの時刻）
@@ -193,8 +205,8 @@
   ansible.builtin.set_fact:
     hw_nw_stored_logs: "{{ hw_nw_stored_logs | default([]) + ([item.dest] if (ok | bool) else []) }}"
     hw_nw_failed_logs: >-
-      {{ hw_nw_failed_logs | default([]) + ([] if (ok | bool) else [item.target_log_file
-         ~ ' (' ~ (hw_nw_copy.results[idx].msg | default('配置先にファイルが無い、またはサイズが一致しない')) ~ ')']) }}
+      {{ hw_nw_failed_logs | default([]) + ([] if (ok | bool) else [item.target_log_file ~ ' → ' ~ item.dest
+         ~ ' (格納に失敗: ' ~ (hw_nw_copy.results[idx].msg | default('配置先にファイルが無い、またはサイズが元より小さい')) ~ ')']) }}
   vars:
     # syslog は配置中も追記されるため、配置先が元のサイズ以上なら配置できたとみなす
     src_size: "{{ (hw_nw_src_stat.results | selectattr('item.target_log_file', 'equalto', item.target_log_file) | first).stat.size }}"
@@ -328,11 +340,25 @@
   ansible.builtin.debug:
     msg:
       - "実行時刻: {{ hw_nw_run_ts }}"
-      - "取得したログファイル（{{ hw_nw_stored_logs | default([]) | length }}件）:"
+      - "格納したログファイル（{{ hw_nw_stored_logs | default([]) | length }}件）:"
       - "{{ hw_nw_stored_logs | default([]) }}"
-      - "取得できなかったログファイル（{{ (hw_nw_missing_logs + hw_nw_failed_logs | default([])) | length }}件）:"
-      - "{{ hw_nw_missing_logs | map('regex_replace', '$', ' (対象ログが存在しない)') | list + hw_nw_failed_logs | default([]) }}"
+      - "取得できなかったログファイル（{{ hw_nw_missing_logs | default([]) | length }}件）:"
+      - "{{ hw_nw_missing_logs | default([]) }}"
+      - "格納できなかったログファイル（{{ hw_nw_failed_logs | default([]) | length }}件）:"
+      - "{{ hw_nw_failed_logs | default([]) }}"
       - "zip化した前回分: {{ hw_nw_zip_test.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | map('regex_replace', '$', '.zip') | list }}"
       - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ hw_nw_zip_test.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
       - "保管期間超過で削除: {{ hw_nw_expired | default([]) }}"
       - "保管中の世代: {{ hw_nw_generations }}"
+
+# --- 10. 取得・格納の失敗を異常終了として報告 ---------------------------------------
+- name: 取得できなかったログ・格納できなかったログがあれば異常終了する
+  ansible.builtin.fail:
+    msg:
+      - "取得または格納できなかったログがあります（取得できなかった: {{ hw_nw_missing_logs | default([]) | length }}件 / 格納できなかった: {{ hw_nw_failed_logs | default([]) | length }}件）。"
+      - "格納できたログは {{ hw_nw_stored_logs | default([]) | length }}件、配置先の日付フォルダは {{ hw_nw_run_ts }} です。"
+      - "取得できなかったログ（{{ inventory_hostname }} 上のパス）:"
+      - "{{ hw_nw_missing_logs | default([]) }}"
+      - "格納できなかったログ（取得元 → 配置先）:"
+      - "{{ hw_nw_failed_logs | default([]) }}"
+  when: (hw_nw_missing_logs | default([]) | length) + (hw_nw_failed_logs | default([]) | length) > 0
