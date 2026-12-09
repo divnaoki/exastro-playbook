@@ -19,3 +19,10 @@ VAR_store_dir_paths:
 
 # Conductorディレクトリ配下の作業ディレクトリ名（put_log と同じ名前にする）
 get_app_service_log_stage_name: log_collect_auto
+
+# 障害対象ホスト上で、取得するログを一時的にコピーする一時ディレクトリの親ディレクトリ。
+# 取得中にログが更新されてもチェックサムが合うよう、コピーしてから取得する。取得後に削除する。
+# 対象ログと同じだけの空き容量が一時的に必要。/tmp は tmpfs の場合があるため /var/tmp を使う。
+get_app_service_log_tmp_parent: /var/tmp
+# Windows の場合（既定はログオンユーザーの一時フォルダ）
+get_app_service_log_win_tmp_parent: "%TEMP%"

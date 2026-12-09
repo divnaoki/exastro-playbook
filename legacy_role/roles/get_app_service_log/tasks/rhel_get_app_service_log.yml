@@ -2,13 +2,15 @@
 # ===========================================================================
 # 種別: OS_gathering（アプリケーション_サービス障害ログの取得）
 # 対象: 障害対象ホスト（RHEL）
-# モジュール: ansible.builtin.assert / set_fact / fail / stat / file / fetch / copy / debug
+# モジュール: ansible.builtin.assert / set_fact / fail / stat / file / fetch / copy / debug / tempfile
 # ---------------------------------------------------------------------------
 # 処理:
 #   1. 入力チェック（Conductorディレクトリ、2リストの行数、同じ格納先での同名ファイル）
 #   2. 対象ログの存在確認（無いログは理由付きで「取得できなかったログ」に記録して続行）
-#   3. 対象ログを Conductorディレクトリへ取得する（fetch）
+#   3. 対象ログを障害対象ホストの一時ディレクトリにコピーし、そのコピーを Conductorディレクトリへ
+#      取得する（fetch）。一時ディレクトリは成否にかかわらず最後に削除する
 #        {{ __conductor_workflowdir__ }}/log_collect_auto/files/<ホスト名>/<連番>_<ファイル名>
+#      ※ 元のログを直接 fetch すると、取得中にログが更新されたときにチェックサムが合わず失敗する
 #   4. 取得できたか確認する（取得に失敗したログも理由付きで記録して続行。
 #      1つも取得できなければ異常終了）
 #   5. 配置先パスと取得できなかったログを書いた変数ファイルを Conductorディレクトリへ置く
@@ -139,21 +141,63 @@
   delegate_to: localhost
   become: false
 
-- name: 対象ログを Conductorディレクトリへ取得する
-  ansible.builtin.fetch:
-    src: "{{ item.target_log_file }}"
-    dest: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
-    flat: true
-    fail_on_missing: false
-  loop: "{{ app_found_rows }}"
-  loop_control:
-    index_var: idx
-    label: "{{ item.target_log_file }}"
-  register: app_fetch
+# 取得中に元のログが更新されると fetch のチェックサムが合わずに失敗するため、
+# いったん障害対象ホストの一時ディレクトリにコピーし（その時点の内容で固定する）、
+# そのコピーを Conductorディレクトリへ取得する。一時ディレクトリは成否にかかわらず最後に削除する。
+- name: 一時ディレクトリを経由して対象ログを Conductorディレクトリへ取得する
+  block:
+    - name: 障害対象ホストに一時ディレクトリを作成する
+      ansible.builtin.tempfile:
+        state: directory
+        path: "{{ get_app_service_log_tmp_parent }}"
+        prefix: log_collect_auto_
+      register: app_tmp_dir
 
-- name: DEBUG(変数値出力)
-  ansible.builtin.debug:
-    var: app_fetch
+    - name: DEBUG(変数値出力)
+      ansible.builtin.debug:
+        var: app_tmp_dir
+
+    - name: 対象ログを一時ディレクトリにコピーする
+      ansible.builtin.copy:
+        src: "{{ item.target_log_file }}"
+        dest: "{{ app_tmp_dir.path }}/{{ idx }}_{{ item.file_name }}"
+        remote_src: true
+        mode: "0600"
+      loop: "{{ app_found_rows }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.target_log_file }}"
+      register: app_tmp_copy
+      # 失敗しても続ける（取得に失敗したログとして記録する）。failed_when: false だと
+      # register の failed が false に書き換わるため ignore_errors を使う
+      ignore_errors: true
+
+    - name: DEBUG(変数値出力)
+      ansible.builtin.debug:
+        var: app_tmp_copy
+
+    - name: 一時ディレクトリのログを Conductorディレクトリへ取得する
+      ansible.builtin.fetch:
+        src: "{{ app_tmp_dir.path }}/{{ idx }}_{{ item.file_name }}"
+        dest: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+        flat: true
+        fail_on_missing: false
+      loop: "{{ app_found_rows }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.target_log_file }}"
+      register: app_fetch
+
+    - name: DEBUG(変数値出力)
+      ansible.builtin.debug:
+        var: app_fetch
+
+  always:
+    - name: 一時ディレクトリを削除する
+      ansible.builtin.file:
+        path: "{{ app_tmp_dir.path }}"
+        state: absent
+      when: app_tmp_dir.path is defined
 
 # --- 4. 取得確認（after） --------------------------------------------------------
 - name: 取得したログが Conductorディレクトリにあることを確認する
@@ -178,7 +222,8 @@
       {{ app_stage_items | default([]) + ([item | combine({'staged_path': staged_path})] if fetched | bool else []) }}
     app_fetch_failed: >-
       {{ app_fetch_failed | default([]) + ([] if fetched | bool else [item.target_log_file ~ ' (取得に失敗: '
-           ~ (app_fetch.results[idx].msg | default('Conductorディレクトリにファイルが無い')) ~ ')']) }}
+           ~ (app_tmp_copy.results[idx].msg if (app_tmp_copy.results[idx].failed | default(false))
+              else (app_fetch.results[idx].msg | default('Conductorディレクトリにファイルが無い'))) ~ ')']) }}
   vars:
     staged_path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
     fetched: "{{ app_staged_stat.results[idx].stat.exists }}"
