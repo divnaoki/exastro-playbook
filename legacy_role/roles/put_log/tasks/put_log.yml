@@ -3,7 +3,7 @@
 # 種別: OS_gathering（障害ログの格納・世代管理）
 # 対象: syslogサーバ
 # モジュール: ansible.builtin.assert / set_fact / fail / command / stat / file / copy
-#             / find / debug
+#             / find / debug、community.general.archive
 # ---------------------------------------------------------------------------
 # 処理:
 #   1. Conductorディレクトリの変数ファイルを読み込み、格納先パスを取得する
@@ -34,9 +34,10 @@
 #
 # 冪等性:
 #   実行のたびに新しい世代を作る処理のため、2回目の実行でも changed が出る。
-#   個々のタスクは creates / state 指定で、二重に実行しても壊れないようにしている。
+#   個々のタスクは state 指定などで、二重に実行しても壊れないようにしている（archive も同じ内容なら作り直さない）。
 #
-# zip 化は外部コレクションに依存しないよう、Python 標準ライブラリ（python -m zipfile）で行う。
+# zip 化は community.general.archive で行う（Exastro 2.10 の実行環境は ansible 12 系で、community.general を含む）。
+# zip ができて空でないことを確認してから元の日付フォルダを削除する。失敗した分は元のフォルダを残し、次回に作り直す。
 # ===========================================================================
 
 # --- 1. 変数ファイル読み込み ---------------------------------------------------
@@ -282,52 +283,73 @@
 - name: 今回分を除いた前回分の日付フォルダを決める
   ansible.builtin.set_fact:
     put_prev_dirs: "{{ put_prev_found.files | map(attribute='path') | reject('search', '/' ~ put_run_ts ~ '$') | sort | list }}"
-    put_python: "{{ ansible_python_interpreter | default(ansible_facts.discovered_interpreter_python) | default('/usr/bin/python3') }}"
 
 - name: DEBUG(変数値出力)
   ansible.builtin.debug:
     var: put_prev_dirs
 
-- name: DEBUG(変数値出力)
-  ansible.builtin.debug:
-    var: put_python
-
 - name: 前回分の日付フォルダを zip 化する
-  ansible.builtin.command:
-    argv: ["{{ put_python }}", -m, zipfile, -c, "{{ item | basename }}.zip", "{{ item | basename }}"]
-    chdir: "{{ item | dirname }}"
-    creates: "{{ item }}.zip"
+  community.general.archive:
+    path: "{{ item }}"
+    dest: "{{ item }}.zip"
+    format: zip
   loop: "{{ put_prev_dirs }}"
-
-- name: 作成した zip が壊れていないか確認する
-  ansible.builtin.command:
-    argv: ["{{ put_python }}", -m, zipfile, -t, "{{ item }}.zip"]
-  loop: "{{ put_prev_dirs }}"
-  register: put_zip_test
-  changed_when: false
-  failed_when: false
+  register: put_zip_result
+  # 失敗しても続ける。failed_when: false だと register の failed が false に書き換わり、
+  # 次の判定で失敗を見分けられないため、ignore_errors を使う
+  ignore_errors: true
 
 - name: DEBUG(変数値出力)
   ansible.builtin.debug:
-    var: put_zip_test
+    var: put_zip_result
+
+- name: 作成した zip を確認する（after）
+  ansible.builtin.stat:
+    path: "{{ item }}.zip"
+    get_checksum: false
+  loop: "{{ put_prev_dirs }}"
+  register: put_zip_stat
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: put_zip_stat
+
+- name: zip 化できた前回分とできなかった前回分を分ける
+  ansible.builtin.set_fact:
+    put_zipped_dirs: "{{ put_zipped_dirs | default([]) + ([item] if (ok | bool) else []) }}"
+    put_zip_failed_dirs: "{{ put_zip_failed_dirs | default([]) + ([] if (ok | bool) else [item]) }}"
+  vars:
+    # archive が失敗しておらず、zip が通常ファイルとしてできていて空でなければ zip 化できたとみなす
+    ok: >-
+      {{ not (put_zip_result.results[idx].failed | default(false))
+         and put_zip_stat.results[idx].stat.exists
+         and put_zip_stat.results[idx].stat.isreg
+         and put_zip_stat.results[idx].stat.size | int > 0 }}
+  loop: "{{ put_prev_dirs }}"
+  loop_control:
+    index_var: idx
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: put_zipped_dirs
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: put_zip_failed_dirs
 
 - name: zip 化できた前回分の日付フォルダを削除する
   ansible.builtin.file:
-    path: "{{ item.item }}"
+    path: "{{ item }}"
     state: absent
-  loop: "{{ put_zip_test.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-  when: item.rc == 0
+  loop: "{{ put_zipped_dirs | default([]) }}"
 
-- name: 検証に失敗した zip を削除する（元のフォルダは残し、次回に作り直す）
+- name: zip 化に失敗した前回分の作りかけの zip を削除する（元のフォルダは残し、次回に作り直す）
   ansible.builtin.file:
-    path: "{{ item.item }}.zip"
+    path: "{{ item }}.zip"
     state: absent
-  loop: "{{ put_zip_test.results }}"
-  loop_control:
-    label: "{{ item.item }}.zip"
-  when: item.rc != 0
+  loop: "{{ put_zip_failed_dirs | default([]) }}"
+  # 通常ファイルのときだけ消す（同じ名前のディレクトリなど、作っていないものは消さない）
+  when: (put_zip_stat.results | selectattr('item', 'equalto', item) | first).stat.isreg | default(false)
 
 - name: 格納先の世代（日付フォルダと zip）を一覧する
   ansible.builtin.find:
@@ -429,8 +451,8 @@
       - "{{ put_missing_logs | default([]) }}"
       - "格納できなかったログファイル（{{ put_failed_logs | default([]) | length }}件）:"
       - "{{ put_failed_logs | default([]) }}"
-      - "zip化した前回分: {{ put_zip_test.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | map('regex_replace', '$', '.zip') | list }}"
-      - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ put_zip_test.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list }}"
+      - "zip化した前回分: {{ put_zipped_dirs | default([]) | map('regex_replace', '$', '.zip') | list }}"
+      - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ put_zip_failed_dirs | default([]) }}"
       - "保管期間超過で削除: {{ put_expired | default([]) }}"
       - "保管中の世代: {{ put_generations }}"
 
