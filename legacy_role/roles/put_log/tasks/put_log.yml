@@ -11,7 +11,7 @@
 #   3. <格納先>/<YYYYMMDDHHMMSS>/<ホスト名>/ を作る
 #   4. ログを配置する（失敗分は記録して続行し、9 で異常終了にする）
 #   5. 配置できたか確認する（存在とサイズ）
-#   6. ローテーション（最後に行う）: 前回分の世代を zip 化し、保管期間を過ぎた世代を削除する
+#   6. ローテーション（最後に行う）: 前日以前の日付フォルダを zip 化し（当日分はフォルダのまま残す）、保管期間を過ぎた世代を削除する
 #   7. 保管数チェック: 保管期間を過ぎた世代が残っていないこと、今回分があることを確認する
 #   8. 結果を出力する
 #   9. 取得できなかったログ・格納できなかったログが1件でもあれば、一覧を出して異常終了する
@@ -267,7 +267,7 @@
     var: put_failed_logs
 
 # --- 6. ローテーション（最後に行う） ---------------------------------------------
-- name: 前回分の日付フォルダを探す
+- name: 格納先の日付フォルダを探す
   ansible.builtin.find:
     paths: "{{ put_retention_by_dir.keys() | list }}"
     file_type: directory
@@ -280,15 +280,16 @@
   ansible.builtin.debug:
     var: put_prev_found
 
-- name: 今回分を除いた前回分の日付フォルダを決める
+- name: zip 化する日付フォルダを決める（前日以前のもの。当日分は同じ日に複数できるため zip 化しない）
   ansible.builtin.set_fact:
-    put_prev_dirs: "{{ put_prev_found.files | map(attribute='path') | reject('search', '/' ~ put_run_ts ~ '$') | sort | list }}"
+    put_prev_dirs: >-
+      {% set r = [] %}{% for d in put_prev_found.files | map(attribute='path') | sort %}{% if (d | basename)[:8] < put_run_ts[:8] %}{% set _ = r.append(d) %}{% endif %}{% endfor %}{{ r }}
 
 - name: DEBUG(変数値出力)
   ansible.builtin.debug:
     var: put_prev_dirs
 
-- name: 前回分の日付フォルダを zip 化する
+- name: 前日以前の日付フォルダを zip 化する
   community.general.archive:
     path: "{{ item }}"
     dest: "{{ item }}.zip"
@@ -314,7 +315,7 @@
   ansible.builtin.debug:
     var: put_zip_stat
 
-- name: zip 化できた前回分とできなかった前回分を分ける
+- name: zip 化できた日付フォルダとできなかった日付フォルダを分ける
   ansible.builtin.set_fact:
     put_zipped_dirs: "{{ put_zipped_dirs | default([]) + ([item] if (ok | bool) else []) }}"
     put_zip_failed_dirs: "{{ put_zip_failed_dirs | default([]) + ([] if (ok | bool) else [item]) }}"
@@ -337,13 +338,13 @@
   ansible.builtin.debug:
     var: put_zip_failed_dirs
 
-- name: zip 化できた前回分の日付フォルダを削除する
+- name: zip 化できた日付フォルダを削除する
   ansible.builtin.file:
     path: "{{ item }}"
     state: absent
   loop: "{{ put_zipped_dirs | default([]) }}"
 
-- name: zip 化に失敗した前回分の作りかけの zip を削除する（元のフォルダは残し、次回に作り直す）
+- name: zip 化に失敗した日付フォルダの作りかけの zip を削除する（元のフォルダは残し、次回に作り直す）
   ansible.builtin.file:
     path: "{{ item }}.zip"
     state: absent
@@ -451,8 +452,8 @@
       - "{{ put_missing_logs | default([]) }}"
       - "格納できなかったログファイル（{{ put_failed_logs | default([]) | length }}件）:"
       - "{{ put_failed_logs | default([]) }}"
-      - "zip化した前回分: {{ put_zipped_dirs | default([]) | map('regex_replace', '$', '.zip') | list }}"
-      - "zip化に失敗した前回分（元のフォルダを残し、次回に再作成）: {{ put_zip_failed_dirs | default([]) }}"
+      - "zip化した前日以前の日付フォルダ: {{ put_zipped_dirs | default([]) | map('regex_replace', '$', '.zip') | list }}"
+      - "zip化に失敗した日付フォルダ（元のフォルダを残し、次回に再作成）: {{ put_zip_failed_dirs | default([]) }}"
       - "保管期間超過で削除: {{ put_expired | default([]) }}"
       - "保管中の世代: {{ put_generations }}"
 
