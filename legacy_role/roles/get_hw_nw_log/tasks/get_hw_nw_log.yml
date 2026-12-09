@@ -66,9 +66,17 @@
   loop_control:
     label: "{{ item.0 }}"
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_rows
+
 - name: 格納先ごとのファイル名を組み立てる（同名チェック用）
   ansible.builtin.set_fact:
     hw_nw_store_keys: "{{ hw_nw_rows | map(attribute='store_dir') | zip(hw_nw_rows | map(attribute='target_log_file') | map('basename')) | map('join', '/') | list }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_store_keys
 
 - name: 同じ格納先に同じファイル名のログがあれば異常終了する
   ansible.builtin.fail:
@@ -90,9 +98,17 @@
     label: "{{ item.target_log_file }}"
   register: hw_nw_src_stat
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_src_stat
+
 - name: 取得できるログと取得できないログを分ける
   ansible.builtin.set_fact:
     hw_nw_found_rows: "{{ hw_nw_src_stat.results | selectattr('stat.exists') | selectattr('stat.isreg') | map(attribute='item') | list }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_found_rows
 
 - name: 取得できないログ（存在しない、または通常ファイルでない）を理由付きで洗い出す
   ansible.builtin.set_fact:
@@ -103,6 +119,10 @@
             + (hw_nw_src_stat.results | selectattr('stat.exists') | rejectattr('stat.isreg') | list) }}"
   loop_control:
     label: "{{ item.item.target_log_file }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_missing_logs
 
 - name: 対象ログが1つも無ければ異常終了する
   ansible.builtin.fail:
@@ -117,11 +137,23 @@
   register: hw_nw_ts_result
   changed_when: false
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_ts_result
+
 - name: 配置先と格納先ごとの保管期間を決める
   ansible.builtin.set_fact:
     hw_nw_run_ts: "{{ hw_nw_ts_result.stdout | trim }}"
     hw_nw_retention_by_dir: >-
       {% set r = {} %}{% for d in hw_nw_rows | map(attribute='store_dir') | unique %}{% set _ = r.update({d: (hw_nw_rows | selectattr('store_dir', 'equalto', d) | map(attribute='retention_days') | max)}) %}{% endfor %}{{ r }}
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_run_ts
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_retention_by_dir
 
 - name: 配置先パスを組み立てる
   ansible.builtin.set_fact:
@@ -134,6 +166,10 @@
   loop_control:
     label: "{{ item.target_log_file }}"
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_store_items
+
 # --- 3. 格納先ディレクトリ存在確認・作成 ------------------------------------------
 - name: 格納先ディレクトリの存在を確認する（before）
   ansible.builtin.stat:
@@ -141,6 +177,10 @@
     get_checksum: false
   loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
   register: hw_nw_store_before
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_store_before
 
 - name: 格納先ディレクトリが無ければ作成する
   ansible.builtin.file:
@@ -158,6 +198,10 @@
     get_checksum: false
   loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
   register: hw_nw_store_after
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_store_after
 
 - name: 格納先ディレクトリを検証する
   ansible.builtin.assert:
@@ -191,6 +235,10 @@
   register: hw_nw_copy
   failed_when: false
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_copy
+
 # --- 6. 配置確認（after） -------------------------------------------------------
 - name: 配置したログを確認する
   ansible.builtin.stat:
@@ -200,6 +248,10 @@
   loop_control:
     label: "{{ item.dest }}"
   register: hw_nw_dest_stat
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_dest_stat
 
 - name: 配置できたログと配置できなかったログを変数に格納する
   ansible.builtin.set_fact:
@@ -218,6 +270,14 @@
     index_var: idx
     label: "{{ item.target_log_file }}"
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_stored_logs
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_failed_logs
+
 # --- 7. ローテーション（最後に行う） ---------------------------------------------
 - name: 前回分の日付フォルダを探す
   ansible.builtin.find:
@@ -228,10 +288,22 @@
     recurse: false
   register: hw_nw_prev_found
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_prev_found
+
 - name: 今回分を除いた前回分の日付フォルダを決める
   ansible.builtin.set_fact:
     hw_nw_prev_dirs: "{{ hw_nw_prev_found.files | map(attribute='path') | reject('search', '/' ~ hw_nw_run_ts ~ '$') | sort | list }}"
     hw_nw_python: "{{ ansible_python_interpreter | default(ansible_facts.discovered_interpreter_python) | default('/usr/bin/python3') }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_prev_dirs
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_python
 
 - name: 前回分の日付フォルダを zip 化する
   ansible.builtin.command:
@@ -247,6 +319,10 @@
   register: hw_nw_zip_test
   changed_when: false
   failed_when: false
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_zip_test
 
 - name: zip 化できた前回分の日付フォルダを削除する
   ansible.builtin.file:
@@ -275,6 +351,10 @@
     recurse: false
   register: hw_nw_gen_found
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_gen_found
+
 - name: 保管期間を過ぎた世代を洗い出す
   ansible.builtin.set_fact:
     hw_nw_expired: "{{ hw_nw_expired | default([]) + [item.path] }}"
@@ -289,6 +369,10 @@
   when:
     - entry_ts != hw_nw_run_ts
     - age_days | int > hw_nw_retention_by_dir[item.path | dirname] | int
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_expired
 
 - name: 保管期間を過ぎた世代を削除する
   ansible.builtin.file:
@@ -306,6 +390,10 @@
     recurse: false
   register: hw_nw_gen_after
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_gen_after
+
 - name: 保管期間を過ぎたのに残っている世代を洗い出す
   ansible.builtin.set_fact:
     hw_nw_over_retention: "{{ hw_nw_over_retention | default([]) + [item.path] }}"
@@ -319,10 +407,18 @@
     label: "{{ item.path }}"
   when: age_days | int > hw_nw_retention_by_dir[item.path | dirname] | int
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_over_retention
+
 - name: 格納先ごとの保管中の世代をまとめる
   ansible.builtin.set_fact:
     hw_nw_generations: "{{ hw_nw_generations | default({}) | combine({item: (hw_nw_gen_after.files | map(attribute='path') | select('match', item ~ '/') | map('basename') | sort | list)}) }}"
   loop: "{{ hw_nw_retention_by_dir.keys() | list }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: hw_nw_generations
 
 - name: 保管数が合っているか確認する（期限切れが残っていない・今回分がある）
   ansible.builtin.assert:

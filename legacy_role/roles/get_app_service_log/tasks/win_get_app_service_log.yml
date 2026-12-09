@@ -52,6 +52,10 @@
   loop_control:
     label: "{{ item.0 }}"
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_rows
+
 - name: 同じ格納先に同じファイル名のログがあれば異常終了する
   ansible.builtin.fail:
     msg:
@@ -65,6 +69,10 @@
   ansible.builtin.set_fact:
     app_stage_root: "{{ __conductor_workflowdir__ }}/{{ get_app_service_log_stage_name }}"
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_stage_root
+
 # --- 2. 対象ログ存在確認（before） ----------------------------------------------
 - name: 対象ログファイルの存在を確認する
   ansible.windows.win_stat:
@@ -75,9 +83,17 @@
     label: "{{ item.target_log_file }}"
   register: app_src_stat
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_src_stat
+
 - name: 取得できるログを決める（存在し、ディレクトリでないもの）
   ansible.builtin.set_fact:
     app_found_rows: "{{ app_src_stat.results | selectattr('stat.exists') | rejectattr('stat.isdir') | map(attribute='item') | list }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_found_rows
 
 - name: 取得できないログ（存在しない、またはディレクトリ）を理由付きで洗い出す
   ansible.builtin.set_fact:
@@ -88,6 +104,10 @@
             + (app_src_stat.results | selectattr('stat.exists') | selectattr('stat.isdir') | list) }}"
   loop_control:
     label: "{{ item.item.target_log_file }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_missing_logs
 
 - name: 対象ログが1つも無ければ異常終了する
   ansible.builtin.fail:
@@ -119,6 +139,10 @@
     label: "{{ item.target_log_file }}"
   register: app_fetch
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_fetch
+
 # --- 4. 取得確認（after） --------------------------------------------------------
 - name: 取得したログが Conductorディレクトリにあることを確認する
   ansible.builtin.stat:
@@ -130,6 +154,10 @@
     label: "{{ item.target_log_file }}"
   register: app_staged_stat
   delegate_to: localhost
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_staged_stat
 
 - name: 取得できたログと取得に失敗したログ（理由付き）を分ける
   ansible.builtin.set_fact:
@@ -146,9 +174,21 @@
     index_var: idx
     label: "{{ item.target_log_file }}"
 
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_stage_items
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_fetch_failed
+
 - name: 取得できなかったログをまとめる
   ansible.builtin.set_fact:
     app_not_collected: "{{ app_missing_logs | default([]) + app_fetch_failed | default([]) }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    var: app_not_collected
 
 - name: ログが1つも取得できなければ異常終了する
   ansible.builtin.fail:
