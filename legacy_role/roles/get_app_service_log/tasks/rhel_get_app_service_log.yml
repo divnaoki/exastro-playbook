@@ -9,7 +9,7 @@
 #   2. 対象ログの存在確認（無いログは理由付きで「取得できなかったログ」に記録して続行）
 #   3. 対象ログを障害対象ホストの一時ディレクトリにコピーし、そのコピーを Conductorディレクトリへ
 #      取得する（fetch）。一時ディレクトリは成否にかかわらず最後に削除する
-#        {{ __conductor_workflowdir__ }}/log_collect_auto/files/<ホスト名>/<連番>_<ファイル名>
+#        {{ __conductor_workflowdir__ }}/log_collect_auto/files/<ホスト名>/<ファイル名>
 #      ※ 元のログを直接 fetch すると、取得中にログが更新されたときにチェックサムが合わず失敗する
 #   4. 取得できたか確認する（取得に失敗したログも理由付きで記録して続行。
 #      1つも取得できなければ異常終了）
@@ -69,13 +69,13 @@
   ansible.builtin.debug:
     var: app_rows
 
-- name: 同じ格納先に同じファイル名のログがあれば異常終了する
+- name: 同じファイル名のログが複数あれば異常終了する（一時ディレクトリ・Conductorディレクトリにファイル名のまま置くため）
   ansible.builtin.fail:
     msg:
-      - "同じ格納先に同じファイル名のログがあります（{{ inventory_hostname }}）。格納時に上書きされるため中止します。"
+      - "同じファイル名のログがあります（{{ inventory_hostname }}）。取得時に上書きされるため中止します。格納先が違っていても同じファイル名は指定できません。"
       - "{{ app_rows | map(attribute='target_log_file') | list }}"
   vars:
-    keys: "{{ app_rows | map(attribute='store_dir') | zip(app_rows | map(attribute='file_name')) | map('join', '/') | list }}"
+    keys: "{{ app_rows | map(attribute='file_name') | list }}"
   when: (keys | unique | list | length) < (keys | length)
 
 - name: Conductorディレクトリの作業ディレクトリ名を決める
@@ -160,7 +160,7 @@
     - name: 対象ログを一時ディレクトリにコピーする
       ansible.builtin.copy:
         src: "{{ item.target_log_file }}"
-        dest: "{{ app_tmp_dir.path }}/{{ idx }}_{{ item.file_name }}"
+        dest: "{{ app_tmp_dir.path }}/{{ item.file_name }}"
         remote_src: true
         mode: "0600"
       loop: "{{ app_found_rows }}"
@@ -178,8 +178,8 @@
 
     - name: 一時ディレクトリのログを Conductorディレクトリへ取得する
       ansible.builtin.fetch:
-        src: "{{ app_tmp_dir.path }}/{{ idx }}_{{ item.file_name }}"
-        dest: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+        src: "{{ app_tmp_dir.path }}/{{ item.file_name }}"
+        dest: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ item.file_name }}"
         flat: true
         fail_on_missing: false
       loop: "{{ app_found_rows }}"
@@ -202,7 +202,7 @@
 # --- 4. 取得確認（after） --------------------------------------------------------
 - name: 取得したログが Conductorディレクトリにあることを確認する
   ansible.builtin.stat:
-    path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+    path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ item.file_name }}"
     get_checksum: false
   loop: "{{ app_found_rows }}"
   loop_control:
@@ -225,7 +225,7 @@
            ~ (app_tmp_copy.results[idx].msg if (app_tmp_copy.results[idx].failed | default(false))
               else (app_fetch.results[idx].msg | default('Conductorディレクトリにファイルが無い'))) ~ ')']) }}
   vars:
-    staged_path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
+    staged_path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ item.file_name }}"
     fetched: "{{ app_staged_stat.results[idx].stat.exists }}"
   loop: "{{ app_found_rows }}"
   loop_control:
