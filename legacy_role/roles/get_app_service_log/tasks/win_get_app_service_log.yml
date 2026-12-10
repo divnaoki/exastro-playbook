@@ -3,14 +3,15 @@
 # 種別: OS_gathering（アプリケーション_サービス障害ログの取得）
 # 対象: 障害対象ホスト（Windows / WinRM 接続）
 # モジュール: ansible.builtin.assert / set_fact / fail / file / fetch / copy / stat / debug
-#             ansible.windows.win_stat / win_tempfile / win_copy / win_file
+#             ansible.windows.win_stat / win_tempfile / win_powershell / win_file
 # ---------------------------------------------------------------------------
 # 処理は rhel_get_app_service_log.yml と同じ。違いは次のとおり。
 #   - 存在確認は ansible.windows.win_stat で行う
 #   - ファイル名は Windows のパス（C:\...）から win_basename で取り出す
 #   - 同名チェックは大文字・小文字を区別しない（Windows のファイル名の扱いに合わせる）
 #   - 取得できないログの判定は「存在しない」「ディレクトリ」の2つ
-#   - 一時ディレクトリは win_tempfile で作り、win_copy でコピーし、win_file で削除する
+#   - 一時ディレクトリは win_tempfile で作り、win_powershell でコピーし、win_file で削除する
+#     （System.evtx など書き込み中のファイルも読めるよう共有読み取りで開いてコピー）
 #
 # エラーハンドリングも RHEL と同じ。一部のログが取得できなくても本Movementは正常終了し、
 # 取得できなかったログ（理由付き）を変数ファイルで put_log に渡して、put_log の最後で異常終了する。
@@ -144,11 +145,19 @@
       ansible.builtin.debug:
         var: app_tmp_dir
 
+    # System.evtx などイベントログサービスが書き込み中のファイルは、win_copy や copy コマンドでは
+    # 「being used by another process」で開けない。書き込み中でも読めるよう共有読み取り（ReadWrite）で
+    # 開いてコピーする。失敗した場合は error に理由が入る。
     - name: 対象ログを一時ディレクトリにコピーする
-      ansible.windows.win_copy:
-        src: "{{ item.target_log_file }}"
-        dest: "{{ app_tmp_dir.path }}\\{{ idx }}_{{ item.file_name }}"
-        remote_src: true
+      ansible.windows.win_powershell:
+        parameters:
+          Src: "{{ item.target_log_file }}"
+          Dest: "{{ app_tmp_dir.path }}\\{{ idx }}_{{ item.file_name }}"
+        script: |
+          param([string]$Src, [string]$Dest)
+          $in = [IO.File]::Open($Src, 'Open', 'Read', 'ReadWrite')
+          $out = [IO.File]::Create($Dest)
+          try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
       loop: "{{ app_found_rows }}"
       loop_control:
         index_var: idx
@@ -207,7 +216,8 @@
       {{ app_stage_items | default([]) + ([item | combine({'staged_path': staged_path})] if fetched | bool else []) }}
     app_fetch_failed: >-
       {{ app_fetch_failed | default([]) + ([] if fetched | bool else [item.target_log_file ~ ' (取得に失敗: '
-           ~ (app_tmp_copy.results[idx].msg if (app_tmp_copy.results[idx].failed | default(false))
+           ~ ((app_tmp_copy.results[idx].error[0].exception.message | default(app_tmp_copy.results[idx].msg | default('一時ディレクトリへのコピーに失敗')))
+              if (app_tmp_copy.results[idx].failed | default(false))
               else (app_fetch.results[idx].msg | default('Conductorディレクトリにファイルが無い'))) ~ ')']) }}
   vars:
     staged_path: "{{ app_stage_root }}/files/{{ inventory_hostname }}/{{ idx }}_{{ item.file_name }}"
