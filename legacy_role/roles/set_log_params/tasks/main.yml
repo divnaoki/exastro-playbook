@@ -1,0 +1,36 @@
+---
+# ===========================================================================
+# set_log_params
+# 後続ロール（get_hw_nw_log / get_app_service_log）は「1行=1ログ」のリスト変数を使う。
+# OASE の利用パラメータシートは1行しか登録できないため、改行（またはカンマ）区切りの値をここでリストにする。
+# set_fact は defaults より優先されるので、後続ロールは変更せずに使える。
+# ===========================================================================
+- name: イベント連携のパラメータが渡されていることを確認する
+  ansible.builtin.assert:
+    that:
+      - VAR_evlink_log_paths | trim | length > 0
+      - VAR_evlink_store_dir | trim | length > 0
+      - VAR_evlink_retention_days | string is match('^[0-9]+$')
+    fail_msg: >-
+      イベント連携のパラメータが足りません
+      （ログパス={{ VAR_evlink_log_paths }} / 格納先={{ VAR_evlink_store_dir }} /
+      保管期間日数={{ VAR_evlink_retention_days }}）。パラメータシート「ログ収集対象定義」を確認してください。
+    quiet: true
+
+- name: 改行（またはカンマ）区切りのログパスをリストにする
+  ansible.builtin.set_fact:
+    evlink_log_path_list: "{{ VAR_evlink_log_paths | regex_replace('[\\r\\n]+', ',') | split(',') | map('trim') | reject('equalto', '') | list }}"
+
+- name: 後続ロールが使うリスト変数を組み立てる
+  ansible.builtin.set_fact:
+    VAR_target_log_file_paths: "{{ evlink_log_path_list }}"
+    VAR_store_dir_paths: "{{ [VAR_evlink_store_dir | trim] * (evlink_log_path_list | length) }}"
+    VAR_retention_days: "{{ [VAR_evlink_retention_days | int] * (evlink_log_path_list | length) }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    msg:
+      対象ホスト: "{{ inventory_hostname }}"
+      ログパス: "{{ VAR_target_log_file_paths }}"
+      格納先: "{{ VAR_store_dir_paths }}"
+      保管期間日数: "{{ VAR_retention_days }}"

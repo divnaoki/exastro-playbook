@@ -107,6 +107,25 @@ legacy_role/roles/
 - アプリ側の RHEL 用と WIN 用は同じパラメータシートを使うため、RHEL ホストと Windows ホストの行は別のオペレーションに登録する。
 - win_get_app_service_log.yml は未検証（構文チェックのみ）。
 
+### OASE からオペレーション名なしで起動する場合（set_log_params、2026-12 追加）
+
+OASE のアクションでオペレーション名を指定せず、「イベント連携」と「利用パラメータシート」で起動するときに使います。OASE が利用パラメータシートに登録できるのはイベントごとに1行だけなので、その1行の値を、後続ロールが使う「1行=1ログ」のリスト変数に展開します。
+
+```
+legacy_role/roles/
+└── set_log_params/   # 改行（またはカンマ）区切りのログパスを VAR_target_log_file_paths などのリストにする
+```
+
+| Movement（インクルード順序） | ロール |
+|---|---|
+| HW_NW 用 | 1: set_log_params → 2: get_hw_nw_log |
+| アプリ（RHEL / WIN）用 | 1: set_log_params → 2: get_app_service_log（格納は次の Movement の put_log） |
+
+- 変数: `VAR_evlink_log_paths`（1行に1パス）、`VAR_evlink_store_dir`、`VAR_evlink_retention_days`
+- 値の出どころ: データシート「ログ収集対象定義」（定義名・ログパス・格納先・保管期間日数）を、OASE が行を登録するシート「ログ収集_イベント受付」のプルダウン（参照項目）から代入値自動登録で渡す。
+- get_hw_nw_log・get_app_service_log・put_log は変更なし（set_fact が defaults より優先されるため）。
+- put_log の Movement には、syslog サーバの行を持つオペレーションを Conductor の個別オペレーションで指定する。
+
 ## 使い方
 
 Exastro に登録した内容（パラメータシート・Movement・代入値自動登録設定・Conductor）と、API での登録方法は [docs/exastro_registration.md](docs/exastro_registration.md) にまとめています。
