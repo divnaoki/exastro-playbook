@@ -11,6 +11,10 @@
 # ※ Windows ホストへの接続方式（WinRM）は機器一覧の認証方式で決まる前提。未検証。
 # ===========================================================================
 
+- name: OASE からオペレーション名なしで起動されたときは、1行のパラメータをリストに展開する
+  ansible.builtin.include_tasks: set_evlink_params.yml
+  when: VAR_evlink_log_paths | default('') | trim | length > 0
+
 - name: OS を判定するための最小限の情報を取得する（min subset。Windows でも os_family が取れる）
   ansible.builtin.setup:
     gather_subset:

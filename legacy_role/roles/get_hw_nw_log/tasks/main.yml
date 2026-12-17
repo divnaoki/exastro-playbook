@@ -5,5 +5,9 @@
 # get_hw_nw_log.yml に記載されているタスクを読み込んで実行する。
 # ===========================================================================
 
+- name: OASE からオペレーション名なしで起動されたときは、1行のパラメータをリストに展開する
+  ansible.builtin.include_tasks: set_evlink_params.yml
+  when: VAR_evlink_log_paths | default('') | trim | length > 0
+
 - name: HW_NW障害ログの取得・配置タスクを読み込む
   ansible.builtin.include_tasks: get_hw_nw_log.yml

@@ -15,6 +15,14 @@ VAR_target_log_file_paths:
 VAR_store_dir_paths:
   - /var/log_collect/app_service
 
+# --- OASE からオペレーション名なしで起動する場合（パラメータシート「ログ収集_イベント受付」由来） ---
+# 値があるときだけ、上のリスト変数をこの値から組み立て直す（tasks/set_evlink_params.yml）。
+# 空のままなら従来どおり上のリスト変数を使う。
+# 取得対象ログファイルパス（1行に1パス）
+VAR_evlink_log_paths: ""
+# 格納先ディレクトリパス（syslogサーバ上の絶対パス）
+VAR_evlink_store_dir: ""
+
 # --- 以下はロール内部の固定値（Exastroの代入値自動登録の対象外） ---
 
 # Conductorディレクトリ配下の作業ディレクトリ名（put_log と同じ名前にする）

@@ -1,0 +1,31 @@
+---
+# ===========================================================================
+# OASE からオペレーション名なしで起動されたときだけ動く（main.yml から呼ぶ）。
+# OASE は利用パラメータシートにイベントごとに1行しか登録できないため、
+# 1つの欄に改行（またはカンマ）区切りで入ったログパスを、このロールが使う
+# 「1行=1ログ」のリスト変数に展開する。set_fact は defaults より優先される。
+# ===========================================================================
+- name: イベント連携のパラメータがそろっていることを確認する
+  ansible.builtin.assert:
+    that:
+      - VAR_evlink_store_dir | trim | length > 0
+    fail_msg: >-
+      イベント連携のパラメータが足りません
+      （ログパス={{ VAR_evlink_log_paths }} / 格納先={{ VAR_evlink_store_dir }}）。パラメータシート「ログ収集対象定義」を確認してください。
+    quiet: true
+
+- name: 改行（またはカンマ）区切りのログパスをリストにする
+  ansible.builtin.set_fact:
+    evlink_log_path_list: "{{ VAR_evlink_log_paths | regex_replace('[\\r\\n]+', ',') | split(',') | map('trim') | reject('equalto', '') | list }}"
+
+- name: このロールが使うリスト変数を組み立てる
+  ansible.builtin.set_fact:
+    VAR_target_log_file_paths: "{{ evlink_log_path_list }}"
+    VAR_store_dir_paths: "{{ [VAR_evlink_store_dir | trim] * (evlink_log_path_list | length) }}"
+
+- name: DEBUG(変数値出力)
+  ansible.builtin.debug:
+    msg:
+      対象ホスト: "{{ inventory_hostname }}"
+      ログパス: "{{ VAR_target_log_file_paths }}"
+      格納先: "{{ VAR_store_dir_paths }}"
